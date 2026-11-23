@@ -472,7 +472,11 @@ source-compatible.)
   `yadif_videotoolbox` frames are not covered (the build does not carry it). A
   VideoToolbox picture whose container says 1:1 while its bitstream says a
   non-square ratio keeps VideoToolbox's own statement; the CPU route would show it
-  square. A stream that says its ratio in the bitstream alone (a transport stream)
+  square. Whether VideoToolbox hands a buffer back from its own pool with the
+  aspect ratio of its last picture, for a stream that goes from non-square to
+  unspecified, is not examined (the conversion pool of the CPU route does not:
+  measured, one buffer reused six times, nothing left over). A stream that says its
+  ratio in the bitstream alone (a transport stream)
   is attached from its frames on the VideoToolbox route too; no fixture is such a
   stream, so that is the code's reading and not a run - the CPU route and the
   deinterlacer are the ones shown with frames that carry it.

@@ -17,8 +17,9 @@ import Libavutil
 /// The sources are the committed fixtures (`h264_interlaced.mkv`,
 /// `h264_flagged_progressive.mkv`, `h264_anamorphic.mkv`, …) read through
 /// `SoftwareVideoDecoder` the way the pipeline reads them, and frames made by hand
-/// (`makeFrame`) for what no fixture is: a stream whose time base is coarse, whose
-/// aspect ratio changes in the middle, or whose decoder is given up on.
+/// (`Frame`) for what no fixture is: a stream whose time base is coarse or whose
+/// aspect ratio changes in the middle; and a packet no decoder can use, for the
+/// hardware decoder that is given up on.
 @Suite("Universal video: time base, pixel aspect ratio, fallback", .serialized)
 struct UniversalVideoTests {
 
