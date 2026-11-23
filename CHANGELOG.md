@@ -640,7 +640,7 @@ source-compatible.)
   60 Mbit/s, 1.9 GB resident at the peak on the Mac - on an Apple TV a way to be
   killed, and a planned film lets a jump into the credits land on it at once.
   `SegmentPlan.keyframePlan` now grants the exception only when the
-  segment fits: the longest gap times the source's average bytes per second may
+  segment is estimated to fit: the longest gap times the source's average bytes per second may
   not exceed a quarter (`LongGapBudget.maxShareOfAvailableMemory`) of
   `os_proc_available_memory()` on iOS, tvOS and visionOS, read when the film is
   planned. Over it, or with nothing to estimate from (neither the source's size
@@ -668,8 +668,9 @@ source-compatible.)
   the transport's own answer: HTTP, a file or a host input alike), the
   container's bit rate over eight when no size is known. On the real file of
   2026-11-06 that is 47.6 GB over 5257 s = 9.05 MB/s, so its 134 s gap is
-  estimated at 1.21 GB against the 1.0 GB the segment is: the safe side (these
-  are the numbers of the entry above, not a new measurement). The size, the
+  estimated at 1.21 GB against the 1.0 GB the segment is: the safe side for the
+  estimate, not for the peak (these are the numbers of the entry above, not a
+  new measurement). The size, the
   bit rate and the memory are all read only when a gap over the cap needs the
   exception, after every other condition of it has passed: a film with no gap
   over 60 s reads none of them, says nothing and is planned exactly as before,
@@ -700,7 +701,11 @@ source-compatible.)
   throwaway command-line process built for Mac Catalyst and kept outside the
   repo: the wrapper answered no figure there, while `os_proc_available_memory()`
   itself answered 0 for that process (not an app, Apple's header); what it says
-  for a Catalyst app was not looked at. The tests reach the macOS wrapper and
+  for a Catalyst app was not looked at. A simulator asks the OS like a device
+  (`os(iOS)` is true there, `isiOSAppOnMac` is false), and what
+  `os_proc_available_memory()` returns for an app in a simulator was not looked
+  at either: if it is 0, a simulator plans no film with a gap over 60 s and plays
+  it in order, as before the entry above. The tests reach the macOS wrapper and
   the pure function behind all three. The estimate is an average: the credits
   are near-static, so their own rate is below it, and a gap of 60 s or less is
   not held to any budget at all (a 60 s GOP at 100 Mbit/s is a segment of
@@ -712,9 +717,9 @@ source-compatible.)
   *Known (a reader's assessment of the code, not measured).* The peak is
   probably nearer twice the segment than once: the mov muxer in fragment mode
   keeps a fragment's `mdat` in a buffer of its own and the sink gets the bytes
-  when the fragment is flushed, and `takeBufferedBytes`
-  (`FMP4SegmentWriter.swift:402`) then reserves the segment's capacity again for
-  the next one. That would fit the 1.9 GB resident for a segment of about 1 GB,
+  when the fragment is flushed, and `takeBufferedBytes` (in
+  `FMP4SegmentWriter.swift`) then reserves the segment's capacity again for the
+  next one. That would fit the 1.9 GB resident for a segment of about 1 GB,
   and it would mean that a segment at the budget's limit takes about half of
   the memory available, not a quarter. And the quarter, with the numbers above,
   plans the real file (1.21 GB estimated, 1.13 GiB) only from about 4.5 GiB
