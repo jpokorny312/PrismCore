@@ -58,15 +58,39 @@ import Libavutil
 /// ## Live sources
 ///
 /// A pipeline built with a `LiveTuning` plays a channel instead of a film. It
-/// changes four things and nothing else: the open's analysis caps (for its own
+/// changes these things and nothing else: the open's analysis caps (for its own
 /// opens; the probe's come from `SourceProbe.openDetached(live:)`), the video
 /// decoder's low-delay flag and CPU slice threads, what happens to the packets
 /// a join cannot decode (video before the first keyframe is not fed to the
 /// decoder; invalid audio is dropped while the audio decoder has not yet
-/// produced a buffer — after that an error is an error), and how a probe's
-/// context is adopted: an input that cannot seek is read on from where the
-/// probe left it, neither rewound nor opened a second time. `live: nil` is the
-/// film path of every release before, byte for byte.
+/// produced a buffer — after that an error is an error), how a probe's
+/// context is adopted (an input that cannot seek is read on from where the
+/// probe left it, neither rewound nor opened a second time), and — the second
+/// half of the live work — the start and the feed loop:
+///
+/// - **The clock does not start at the first picture** but when decoded audio
+///   covers it (`LiveTuning.Gate`), because a live multiplex carries the audio
+///   later than the picture of the same timestamp. The reader keeps reading
+///   while the clock is held, up to a cap on the pictures it holds. It starts at
+///   a picture's time and at no other: with both tracks and no picture yet, the
+///   gate holds, and the first picture starts the clock.
+/// - **`play()` and `pause()` act from the caller's thread.** The feed queue of
+///   a live source sits inside `av_read_frame` and would serve them after half a
+///   second of audio has come in; for a film they go through the feed queue as
+///   they always did.
+/// - **The feed loop sleeps** (`LiveTuning.pumpBackoffMilliseconds`) when it has
+///   nothing to read, and queues `LiveTuning.videoDepth` pictures, not 6.
+/// - **The moments of a start are reported** as `LiveEvent`s, and the memory the
+///   decoded pictures take is readable (`pendingVideoBytes`, `decodedFootprint`).
+///
+/// A `seek` is not a live operation (a live source cannot go back), but one does
+/// happen: a renderer's recovery re-feeds the renderers from where the reader is.
+/// Its end gives the clock back without overriding a `play()` or `pause()` that
+/// came meanwhile (they do not wait for the feed queue), and without starting a
+/// clock the start gate is holding (`finishLiveSeek`).
+///
+/// `live: nil` is the film path of every release before, byte for byte: no
+/// gate, no event, no sleep, no lock the film path did not take before.
 ///
 /// ## Not here yet
 ///
@@ -138,8 +162,47 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// Called on the feed queue whenever `state` changes. Set before `load`.
     public var onStateChange: (@Sendable (State) -> Void)?
 
+    /// The moments of a live start (`LiveEvent`), for the host's log and its
+    /// start-time measurements. Set before `load`. Never called for a film.
+    ///
+    /// **Threads.** On whichever thread the event happens: the feed queue for
+    /// most; the caller's thread for what `play()` itself does (a live `play()`
+    /// starts the clock from there); and a global dispatch queue's thread when the
+    /// gate's timer is what starts it. So the closure may run on any thread,
+    /// concurrently with the host's own calls, and must be thread-safe and quick —
+    /// it is called in the middle of the feed loop. **It is never called while
+    /// the pipeline holds one of its locks** (`stateLock`, the gate's): it may
+    /// read `state`, `pendingVideoBytes` and the rest. It must not call `stop()`
+    /// or the synchronous `load` (it may be running on the feed queue).
+    public var onLiveEvent: (@Sendable (LiveEvent) -> Void)?
+
     public var state: State {
         stateLock.withLock { storedState }
+    }
+
+    /// Bytes of decoded video the feed loop holds for the display layer — the
+    /// pictures that are waiting, not the ones the renderer already has. It is
+    /// what the pipeline's own caps compare (64 MB, and the gate's `holdBytes`
+    /// while the clock is held), published for a live pipeline's memory guard.
+    ///
+    /// Readable from any thread, at any time: it is a number the feed loop
+    /// publishes under a lock of its own, never the queue itself, so reading it
+    /// neither waits for the network nor for a `stop()`. `0` after `stop()`, and
+    /// `0` for a **film**, which publishes nothing (its feed loop takes no lock
+    /// for it).
+    public var pendingVideoBytes: Int {
+        heldPictures?.pendingBytes ?? 0
+    }
+
+    /// What the pipeline knows it holds in decoded pictures: the pending ones,
+    /// or — on the CPU route, whose conversion pool keeps
+    /// `PixelBufferTransfer.minimumBufferCount` buffers allocated whether or not
+    /// a picture is in them — that floor, whichever is larger. A **lower bound**
+    /// of what the decoder side takes, not what the system counts: the pictures
+    /// the renderers hold and the pool's buffers beyond its floor are not in it.
+    /// Readable from any thread like `pendingVideoBytes`; `0` for a film.
+    public var decodedFootprint: Int {
+        heldPictures?.footprintBytes ?? 0
     }
 
     /// Master-clock time, i.e. the presentation time being rendered. On the
@@ -280,6 +343,36 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// pipeline: two pipelines in one process (a channel and a film) never share
     /// a setting, which is the reason it is an instance value and not a global.
     private let live: LiveTuning?
+    /// The depth of the video queue: a live tuning's own (`LiveTuning.videoDepth`,
+    /// at least 1), else `Pacing`'s — which is what a film has always used.
+    private let videoDepthSetting: Int
+    /// Live only: when the clock may start. `nil` for a film, which has no
+    /// start to gate and is never asked about one.
+    private let startGate: LiveStartGate?
+    /// Live only: the decoded-picture numbers the host may read. `nil` for a film.
+    private let heldPictures: HeldPictureGauge?
+    /// Time, behind a seam: the gate's timer and the feed loop's sleep.
+    private let timing: Timing
+
+    /// The two things this pipeline asks the clock of the world for. A seam
+    /// because a test cannot wait for a gate's 1.5 s, or measure whether a loop
+    /// slept, without it; the shipping value is `real`.
+    struct Timing {
+        /// Run `work` after `milliseconds`, on any thread.
+        var after: (_ milliseconds: Int, _ work: @escaping @Sendable () -> Void) -> Void
+        /// Sleep the calling thread for `milliseconds`.
+        var pause: (_ milliseconds: Int) -> Void
+
+        static let real = Timing(
+            after: { milliseconds, work in
+                DispatchQueue.global(qos: .userInitiated)
+                    .asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: work)
+            },
+            pause: { milliseconds in
+                Thread.sleep(forTimeInterval: Double(milliseconds) / 1000)
+            }
+        )
+    }
 
     /// Everything below — the demuxer, the decoders, the pending queues — is
     /// touched only on this serial queue, which is also the queue both renderers
@@ -353,10 +446,27 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private var storedSkippedVideoPackets = 0
     private var storedDroppedAudioPackets = 0
 
+    /// What a live start has told the host so far (`LiveEvent`): each of these
+    /// goes from `false` to `true` once, on the feed queue, and never for a film.
+    private var reportedFirstStartablePacket = false
+    private var reportedFirstPictureDecoded = false
+    private var reportedFirstPictureEnqueued = false
+    private var reportedSkippedPackets = false
+    /// Audio buffers that reached the renderer behind a running clock, until the
+    /// first one in time (`LiveEvent.audioLate`); `audioLateSettled` once that
+    /// buffer has come and the run, if there was one, has been reported.
+    private var lateAudioBuffers = 0
+    private var audioLateSettled = false
+
     private var pendingVideo: [CMSampleBuffer] = []
     /// Decoded bytes held in `pendingVideo`, kept alongside so the byte cap
-    /// is one comparison rather than a walk of the queue per packet.
-    private var pendingVideoBytes = 0
+    /// is one comparison rather than a walk of the queue per packet. Feed-queue
+    /// state; a live pipeline publishes it for the host through `heldPictures`
+    /// (`pendingVideoBytes`).
+    private var heldVideoBytes = 0
+    /// What the newest queued picture cost, for the pool floor of
+    /// `decodedFootprint`. Live only.
+    private var lastVideoFrameBytes = 0
     private var pendingAudio: [CMSampleBuffer] = []
     /// Set while the system reports memory pressure: the pending window
     /// shrinks to the minimum that still decouples the renderers, and the
@@ -455,12 +565,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         allowHardwareDecode: Bool = true,
         audioDelaySeconds: Double = 0,
         live: LiveTuning? = nil,
+        timing: Timing = .real,
         demuxSeek: @escaping (UnsafeMutablePointer<AVFormatContext>, Int64) -> Int32 = { input, target in
             avformat_seek_file(input, -1, Int64.min, target, target, AVSEEK_FLAG_BACKWARD)
         }
     ) {
         self.demuxSeek = demuxSeek
         self.live = live
+        self.timing = timing
+        self.videoDepthSetting = live.map { max(1, $0.videoDepth) } ?? pacing.videoDepth
+        self.startGate = live.map { LiveStartGate(tuning: $0.gate) }
+        self.heldPictures = live == nil ? nil : HeldPictureGauge()
         self.videoSink = videoSink
         self.audioSink = audioSink
         self.timeline = timeline
@@ -564,7 +679,22 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    /// Start (or resume) playback.
+    ///
+    /// A film's `play()` goes through the feed queue, so one made while `load` is
+    /// still running waits behind it and takes effect when it has finished. **A
+    /// live source's does not wait for anything** (`playLive`): it acts on the
+    /// caller's thread, and so finds a pipeline that is still `.loading` in a state
+    /// it cannot play from and **does nothing** — the call is lost, not queued. Call
+    /// it once `load` has returned; a host plays after its own "ready", which is
+    /// when that is.
     public func play() {
+        // A live source starts from the caller's thread, and through its start
+        // gate; a film goes through the feed queue, as it always did.
+        if live != nil {
+            playLive()
+            return
+        }
         feedQueue.async { [self] in
             guard input != nil, !stopped else { return }
             // Resuming from `.ended` would need a seek first; a host that wants
@@ -576,12 +706,88 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    /// Pause playback. Only a pipeline that is `.playing` is paused. A film's
+    /// `pause()` goes through the feed queue like its `play()` (behind a `load` that
+    /// is still running); a live source's acts at once, on the caller's thread — see
+    /// `play()` for what that means before `load` has returned. (Either way a
+    /// `pause()` made while loading finds nothing playing and pauses nothing.)
     public func pause() {
+        if live != nil {
+            pauseLive()
+            return
+        }
         feedQueue.async { [self] in
             guard input != nil, !stopped, state == .playing else { return }
             timeline.setRate(0, time: timeline.currentTime)
             setState(.paused)
         }
+    }
+
+    /// `play()` of a live source. **From the caller's thread**, not through the
+    /// feed queue: with a live source the feed queue sits parked inside
+    /// `av_read_frame` (the reader blocks until the next packet), and a play
+    /// request queued behind it is served only when enough audio has come in to
+    /// fill the queues — about half a second in the probe, which is half a second
+    /// of black screen between "ready" and the clock. The clock is thread-safe
+    /// and the gate has its own lock, so nothing here needs the feed queue; it is
+    /// only asked to carry on reading afterwards.
+    ///
+    /// The gate decides whether the clock starts now (the audio already covers
+    /// the first picture, or there is nothing to wait for) or is held (the timer
+    /// is then set, and the reader reads on until the audio, the timer or the
+    /// cap opens the gate). The state is `.playing` either way: the host asked
+    /// for play, and the clock follows within the gate's limit. The state moves
+    /// **inside the gate's lock**, in the same breath as the clock: a seek that
+    /// ends meanwhile (`finishLiveSeek`) reads it under that lock and so finds the
+    /// clock and the state together.
+    private func playLive() {
+        guard let startGate, storedStateIsResumable else { return }
+        var moved = false
+        let outcome = startGate.play(
+            start: { anchor in
+                timeline.setRate(1, time: anchor == nil ? .zero : timeline.currentTime)
+            },
+            accepted: { moved = moveStateIfResumable(to: .playing) }
+        )
+        if moved { onStateChange?(.playing) }
+        switch outcome {
+        case .ignored:
+            return
+        case .resumed, .stillHolding:
+            break
+        case .started(let opener):
+            emit(.clockStarted(by: opener))
+        case .holding(let generation):
+            timing.after(live?.gate.maxWaitMilliseconds ?? 0) { [weak self] in
+                self?.gateTimerFired(generation: generation)
+            }
+        }
+        feedQueue.async { [self] in pump() }
+    }
+
+    /// `pause()` of a live source, from the caller's thread for the reason
+    /// `playLive` is — and for the order it keeps: a `pause()` queued on the feed
+    /// queue would run *after* a `play()` that came behind it and undo it.
+    /// Pausing ends a hold that is on; the gate's lock is what orders the pause
+    /// against whatever is about to start the clock, and the state moves inside
+    /// it, with the clock (see `playLive`).
+    private func pauseLive() {
+        guard let startGate, state == .playing else { return }
+        var moved = false
+        startGate.pause {
+            timeline.setRate(0, time: timeline.currentTime)
+            moved = moveStateIfResumable(to: .paused)
+        }
+        if moved { onStateChange?(.paused) }
+    }
+
+    /// The gate's timer ran out for the hold of `generation` (any thread).
+    private func gateTimerFired(generation: Int) {
+        guard let startGate else { return }
+        let opener = startGate.timerFired(generation: generation) {
+            timeline.setRate(1, time: timeline.currentTime)
+        }
+        if let opener { emit(.clockStarted(by: opener)) }
     }
 
     /// Seek to `time`: libavformat lands on the keyframe at or before it, the
@@ -619,6 +825,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             guard seekDemuxer(input, to: time) || forceRefill else {
                 // A source with no index (raw MPEG-2 TS) can refuse; leaving the
                 // demuxer where it is beats tearing the session down.
+                if live != nil { finishLiveSeek(resumingAt: { timeline.currentTime }); return }
                 setState(wasPlaying ? .playing : .paused)
                 if wasPlaying { timeline.setRate(1, time: timeline.currentTime) }
                 return
@@ -661,12 +868,37 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // so don't restart the clock on a position nobody wants.
                 return
             }
+            if live != nil {
+                finishLiveSeek(resumingAt: { anchorTime })
+                pump()
+                return
+            }
             setState(wasPlaying ? .playing : .paused)
             if wasPlaying {
                 timeline.setRate(1, time: anchorTime)
             }
             pump()
         }
+    }
+
+    /// The end of a seek of a **live** source — a renderer recovery, or a seek the
+    /// source refused — which does not write the state and does not read
+    /// `wasPlaying`. A film's `play()` and `pause()` are queued behind a seek on
+    /// the feed queue, so what the seek found at its start is still what is true at
+    /// its end; a live source's run on the caller's thread and can have come while
+    /// the seek was flushing and refilling. Restoring the state from `wasPlaying`
+    /// would then overwrite them — a `play()` ends as `.paused` with a clock that
+    /// runs (and a later `pause()` is refused for want of a playing state), a
+    /// `pause()` as `.playing` with a clock that was started again — so the host's
+    /// last word stands, and the seek only gives the clock back what it took: the
+    /// gate (`seekEnded`) reads the state under its own lock and starts the clock at
+    /// `time` when the state is `.playing` and the clock is not being held for the
+    /// sound.
+    private func finishLiveSeek(resumingAt time: () -> CMTime) {
+        _ = startGate?.seekEnded(
+            playing: { state == .playing },
+            start: { timeline.setRate(1, time: time()) }
+        )
     }
 
     private func isCurrentSeek(_ generation: UInt64) -> Bool {
@@ -734,8 +966,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 drainPending()
                 return
             }
-            let videoCapped = pendingVideoBytes >= pacing.maxPendingVideoBytes
-                || pendingVideo.count >= pacing.videoDepth * pacing.hardCapMultiplier
+            let videoCapped = heldVideoBytes >= pacing.maxPendingVideoBytes
+                || pendingVideo.count >= videoDepthSetting * pacing.hardCapMultiplier
             let audioCapped = pendingAudio.count >= pacing.audioDepth * pacing.hardCapMultiplier
             if videoCapped || audioCapped { return }
             if reachedEOF, let videoDecoder {
@@ -927,6 +1159,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
 
     /// Tear everything down. The pipeline is single-use afterwards.
     public func stop() {
+        // A live clock must not start any more, from anywhere: before everything
+        // else, so a `play()` or the gate's timer that comes after this finds the
+        // gate off, and the rate the feed queue sets below is the last word.
+        startGate?.deactivate()
         // Trip the read guard BEFORE queueing behind the feed loop: the loop
         // may be blocked inside `av_read_frame` against a server that stopped
         // answering, and `feedQueue.sync` would wait on exactly that read.
@@ -980,6 +1216,23 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// the precondition seek coalescing is about. Never called in production.
     func blockFeedQueueForTesting(until gate: DispatchSemaphore) {
         feedQueue.async { gate.wait() }
+    }
+
+    /// Decoded pictures waiting for the display layer, counted on the feed
+    /// queue (the number `pendingVideoBytes` is the bytes of). For tests.
+    var pendingVideoFramesForTesting: Int {
+        feedQueue.sync { pendingVideo.count }
+    }
+
+    /// The live start gate, `nil` for a film. For tests.
+    var startGateForTesting: LiveStartGate? { startGate }
+
+    /// Whether this pipeline has any live machinery at all — a start gate, a
+    /// picture gauge — and how many times it has taken a lock of its own: a
+    /// film has none and takes none, which is what a test of the film path asks.
+    var liveMachineryForTesting: (exists: Bool, lockAcquisitions: Int) {
+        (startGate != nil || heldPictures != nil,
+         (startGate?.acquisitions ?? 0) + (heldPictures?.acquisitions ?? 0))
     }
 
     // MARK: - Setup
@@ -1193,6 +1446,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             joiningVideo = videoDecoder != nil
             joiningAudio = audioDecoder != nil
         }
+        // A live clock waits for the audio to meet the picture, which a source
+        // with one of the two has nothing to wait for.
+        startGate?.configure(video: videoDecoder != nil, audio: audioDecoder != nil)
     }
 
     /// Both renderers pull on the same serial queue, so a callback can never run
@@ -1219,11 +1475,14 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             while !stopped {
                 drainPending()
 
-                let videoDepth = underMemoryPressure ? min(2, pacing.videoDepth) : pacing.videoDepth
+                let videoDepth = underMemoryPressure ? min(2, videoDepthSetting) : videoDepthSetting
                 let audioDepth = underMemoryPressure ? min(8, pacing.audioDepth) : pacing.audioDepth
                 let videoWantsMore = videoDecoder != nil && pendingVideo.count < videoDepth
                 let audioWantsMore = audioDecoder != nil && pendingAudio.count < audioDepth
-                guard videoWantsMore || audioWantsMore || reachedEOF else { return }
+                // Live only — a film is never holding, and asks nothing to know
+                // it: no lock, no gate.
+                let holding = isHoldingTheClock()
+                guard videoWantsMore || audioWantsMore || reachedEOF || holding else { pauseFeedLoop(); return }
 
                 // The bound on "read for whoever is still hungry": one stream's
                 // queue may run ahead of its depth while we chase the other, but
@@ -1232,7 +1491,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 let videoByteCap = underMemoryPressure
                     ? pacing.maxPendingVideoBytes / 4
                     : pacing.maxPendingVideoBytes
-                let videoCapped = pendingVideoBytes >= videoByteCap
+                let videoCapped = heldVideoBytes >= videoByteCap
                     || pendingVideo.count >= videoDepth * pacing.hardCapMultiplier
                 let audioCapped = pendingAudio.count >= audioDepth * pacing.hardCapMultiplier
 
@@ -1246,7 +1505,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     }
                     return
                 }
-                if videoCapped || audioCapped { return }
+                // The caps are for a clock that runs. While it is held the reader
+                // goes on past them — the audio is behind the picture in the
+                // stream, and a reader that stops here never sees it — and the
+                // gate's own cap (`isHoldingTheClock`) is the bound. All of them:
+                // the ones shrunk under memory pressure (`underMemoryPressure`:
+                // a quarter of the byte cap, a depth of 2) are lifted too, and the
+                // gate's cap does not shrink under pressure — that is for the
+                // host's memory guard (`pendingVideoBytes`) to catch. The pending
+                // audio has no count limit while the hold lasts: its bound is the
+                // hold's length (`LiveStartGate`).
+                if (videoCapped || audioCapped) && !holding { pauseFeedLoop(); return }
 
                 try readAndDecodeOnePacket()
             }
@@ -1261,7 +1530,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         while let next = pendingVideo.first, videoSink.isReadyForMoreSamples {
             videoSink.enqueue(next)
             pendingVideo.removeFirst()
-            pendingVideoBytes = max(0, pendingVideoBytes - Self.decodedByteCount(of: next))
+            heldVideoBytes = max(0, heldVideoBytes - Self.decodedByteCount(of: next))
             let pts = CMSampleBufferGetPresentationTimeStamp(next)
             if pts.isValid, !lastEnqueuedVideoPTS.isValid || pts > lastEnqueuedVideoPTS {
                 lastEnqueuedVideoPTS = pts
@@ -1270,6 +1539,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             if end.isValid, !lastEnqueuedVideoEnd.isValid || end > lastEnqueuedVideoEnd {
                 lastEnqueuedVideoEnd = end
             }
+            if live != nil { noteVideoLeftTheQueue() }
         }
         while let next = pendingAudio.first, audioSink.isReadyForMoreSamples {
             let delivered: CMSampleBuffer
@@ -1281,17 +1551,146 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             if end.isValid, !lastEnqueuedAudioEnd.isValid || end > lastEnqueuedAudioEnd {
                 lastEnqueuedAudioEnd = end
             }
+            if live != nil { noteAudioDelivered(end: end) }
         }
     }
 
     private func appendPendingVideo(_ sampleBuffer: CMSampleBuffer) {
         pendingVideo.append(sampleBuffer)
-        pendingVideoBytes += Self.decodedByteCount(of: sampleBuffer)
+        let bytes = Self.decodedByteCount(of: sampleBuffer)
+        heldVideoBytes += bytes
+        if live != nil {
+            lastVideoFrameBytes = bytes
+            publishHeldPictures()
+        }
     }
 
     private func clearPendingVideo() {
         pendingVideo.removeAll()
-        pendingVideoBytes = 0
+        heldVideoBytes = 0
+        if live != nil { publishHeldPictures() }
+    }
+
+    // MARK: - The live start (feed queue)
+
+    /// Live only: whether the clock is held for the audio and the reader should
+    /// go on reading, with the gate's cap as the bound — decoded pictures held
+    /// reach `holdFrames` or `holdBytes` and the clock starts here and now, the
+    /// first audio buffers late (the sound sets in a moment later), instead of the
+    /// reader standing still and never seeing the audio. `false` for a film
+    /// before it has looked at anything.
+    private func isHoldingTheClock() -> Bool {
+        guard let live, let startGate else { return false }
+        let room = pendingVideo.count < live.gate.holdFrames && heldVideoBytes < live.gate.holdBytes
+        switch startGate.hold(roomLeft: room, start: { timeline.setRate(1, time: timeline.currentTime) }) {
+        case .notHolding:
+            return false
+        case .holding:
+            return true
+        case .opened(let opener):
+            emit(.clockStarted(by: opener))
+            return false
+        }
+    }
+
+    /// Live only: the feed loop has come round with nothing to read. AVFoundation
+    /// calls the renderers' request block again at once while a renderer is
+    /// ready, so returning immediately is a busy loop (`LiveTuning.pumpBackoffMilliseconds`).
+    /// A film's loop returns as it always did.
+    private func pauseFeedLoop() {
+        guard let live, live.pumpBackoffMilliseconds > 0 else { return }
+        timing.pause(live.pumpBackoffMilliseconds)
+    }
+
+    /// Live only: a decoded picture went to the display layer, and the queue is
+    /// shorter by it.
+    private func noteVideoLeftTheQueue() {
+        publishHeldPictures()
+        guard !reportedFirstPictureEnqueued else { return }
+        reportedFirstPictureEnqueued = true
+        emit(.firstPictureEnqueued)
+    }
+
+    /// Live only: a decoded audio buffer is with the audio renderer. Once the
+    /// clock runs, one that ends before it is late — the renderer drops it. The
+    /// buffers come in presentation order, so the late ones are the first ones
+    /// after the start and the first buffer in time ends the run: that is when it
+    /// is reported (if there was one), and the question is closed — nothing is
+    /// read off the clock for the rest of the stream.
+    private func noteAudioDelivered(end: CMTime) {
+        guard !audioLateSettled, end.isValid, timeline.rate > 0 else { return }
+        if end < timeline.currentTime {
+            lateAudioBuffers += 1
+            return
+        }
+        audioLateSettled = true
+        if lateAudioBuffers > 0 { emit(.audioLate(count: lateAudioBuffers)) }
+    }
+
+    /// Live only: decoded audio is in hand up to the end of `sampleBuffer`. The
+    /// gate opens on it when it covers the first picture.
+    private func noteDecodedAudio(_ sampleBuffer: CMSampleBuffer) {
+        guard let startGate else { return }
+        let end = Self.presentationEnd(of: sampleBuffer)
+        guard end.isValid else { return }
+        let opener = startGate.decodedAudio(end: end) {
+            timeline.setRate(1, time: timeline.currentTime)
+        }
+        if let opener { emit(.clockStarted(by: opener)) }
+    }
+
+    /// Live only: a video packet is about to go to the decoder. The first one
+    /// flagged as a keyframe is the first a decoder can start from.
+    private func noteVideoPacket(_ packet: UnsafeMutablePointer<AVPacket>) {
+        guard !reportedFirstStartablePacket, (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0 else { return }
+        reportedFirstStartablePacket = true
+        emit(.firstStartablePacket)
+        reportJoinIfOver()
+    }
+
+    /// Live only: says once what the join did not feed to a decoder, when it is
+    /// over on both streams — the video at its first keyframe, the audio at its
+    /// first decoded buffer — so both numbers are final. The audio of a live
+    /// multiplex usually starts after the keyframe, and a count taken at the
+    /// keyframe would say 0 for the packet that comes right behind it.
+    private func reportJoinIfOver() {
+        guard !reportedSkippedPackets, live?.skipUndecodableBeforeFirstKeyframe == true,
+              !joiningVideo, !joiningAudio else { return }
+        reportedSkippedPackets = true
+        let skipped = skippedPackets
+        emit(.skippedPackets(video: skipped.video, audio: skipped.audio))
+    }
+
+    /// Live only: what the host may read about the pictures the pipeline holds
+    /// (`pendingVideoBytes`, `decodedFootprint`). The pool's floor is only known
+    /// for the CPU route, whose pictures come from a pool of
+    /// `PixelBufferTransfer.minimumBufferCount` buffers of this size.
+    private func publishHeldPictures() {
+        guard let heldPictures else { return }
+        let floor = videoDecoder?.route == .softwareCopy
+            ? PixelBufferTransfer.minimumBufferCount * lastVideoFrameBytes
+            : 0
+        heldPictures.publish(pendingBytes: heldVideoBytes, poolFloorBytes: floor)
+    }
+
+    /// Live only: say what happened (`onLiveEvent`). Never under a lock.
+    private func emit(_ event: LiveEvent) {
+        guard live != nil, let handler = onLiveEvent else { return }
+        handler(event)
+    }
+
+    /// The state moves only from one a host could have played or paused in. The
+    /// live transport calls (`playLive`, `pauseLive`) run on the caller's thread,
+    /// so a `stop()` can have come between their check and their change, and the
+    /// change must not turn an idle pipeline back into a playing one. Returns
+    /// whether it moved; **the caller tells `onStateChange`**, outside every lock
+    /// (the live transport calls move the state inside the gate's lock).
+    private func moveStateIfResumable(to newState: State) -> Bool {
+        stateLock.withLock {
+            guard storedState == .paused || storedState == .playing, storedState != newState else { return false }
+            storedState = newState
+            return true
+        }
     }
 
     /// What a decoded frame costs in memory: the pixel buffer's planes as
@@ -1484,6 +1883,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 }
                 joiningVideo = false
             }
+            if live != nil { noteVideoPacket(packet) }
             try videoDecoder?.decode(packet, emit: acceptVideo)
         case audioStreamIndex:
             if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {
@@ -1492,7 +1892,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     storedDroppedAudioPackets += 1
                     return storedDroppedAudioPackets
                 }
-                if dropped >= Self.maxDroppedAudioPackets { joiningAudio = false }
+                if dropped >= Self.maxDroppedAudioPackets {
+                    joiningAudio = false
+                    // The audio's join ends here too, by giving up: the host is told
+                    // what the join cost before the packet after this one is the error.
+                    if live != nil { reportJoinIfOver() }
+                }
             }
         default:
             break   // a stream we didn't select (second audio track, subtitles)
@@ -1500,6 +1905,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     }
 
     private func acceptVideo(_ sampleBuffer: CMSampleBuffer) throws {
+        if live != nil, !reportedFirstPictureDecoded {
+            reportedFirstPictureDecoded = true
+            emit(.firstPictureDecoded)
+        }
         // A track switch's rewind re-decodes frames the renderer already
         // holds; re-enqueuing them would make the video path a participant in
         // an audio-only operation. Drop up to the watermark, then stand down.
@@ -1534,6 +1943,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         // The audio decoder has locked on: what it rejects from here on is an
         // error, not a join (`joiningAudio`).
         joiningAudio = false
+        if live != nil { reportJoinIfOver() }
         // The switch's rewind lands on a keyframe before the clock's present;
         // the new track's audio from that gap must not reach the renderer
         // (late while playing, a stale burst on resume while paused).
@@ -1551,6 +1961,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             anchorClock(on: sampleBuffer)
         }
         pendingAudio.append(sampleBuffer)
+        if live != nil { noteDecodedAudio(sampleBuffer) }
     }
 
     /// Park the master clock on the first buffer of a run (load, or after a
@@ -1563,6 +1974,14 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         anchorTime = time
         clockAnchored = true
         timeline.setRate(0, time: time)
+        // After the clock is parked on it, so a `play()` that finds the anchor
+        // finds the clock there too. A live hold that was waiting for exactly this
+        // picture (the sound had come first, or the hold's limit had run out with
+        // no picture to start on) starts the clock here, AT the anchor — and the
+        // start is reported after the gate's lock is gone, before the picture
+        // itself has been handed to the display layer.
+        let opener = startGate?.anchored(at: time, start: { timeline.setRate(1, time: time) })
+        if let opener { emit(.clockStarted(by: opener)) }
     }
 
     private var storedStateIsResumable: Bool {
@@ -1573,6 +1992,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     }
 
     private func fail(_ error: any Error) {
+        // A live clock must not start after this (a held gate's timer, a `play()`).
+        startGate?.deactivate()
         // A read or decode error ends the session: the renderers keep whatever
         // they were given (so the last second still plays out) and the state
         // tells the host to route elsewhere.

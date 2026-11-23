@@ -69,12 +69,114 @@ public struct LiveTuning: Sendable, Equatable {
     /// proven fact — this switch is how a device run compares.
     public var skipUndecodableBeforeFirstKeyframe: Bool
 
+    /// How long the feed loop sleeps, in milliseconds, whenever it comes round
+    /// with nothing to read (both queues at their caps). AVFoundation calls the
+    /// renderers' request block again at once while a renderer is still ready,
+    /// so a pass that returns instantly is a busy loop — about one core in
+    /// steady state, measured at 90 to 100 % in the probe; 5 ms took it away.
+    /// `0` (or less) does not sleep. Only a live pipeline ever does: a film's
+    /// feed loop returns as it always did.
+    public var pumpBackoffMilliseconds: Int
+
+    /// The start gate: when a live source's clock may start (`Gate`).
+    public var gate: Gate
+
+    /// Decoded pictures the feed loop keeps queued for the video renderer, in
+    /// frames; a film's is 6 (`SoftwarePlaybackPipeline.Pacing`, about a
+    /// quarter of a second at 24 fps). Live reads further ahead (14) because a
+    /// channel carries its audio later than the picture of the same timestamp
+    /// and the loop has to see the audio before it can stop reading for video
+    /// (the hard cap on the queue is four times this, as for a film). Below 1
+    /// is read as 1: a depth of 0 would be a feed loop that never reads.
+    public var videoDepth: Int
+
+    /// When the clock of a live source starts, and how much decoded picture the
+    /// pipeline may hold while it waits (see `LiveTuning.gate`).
+    ///
+    /// A live multiplex carries a channel's audio 0.5 to 1 s later than the
+    /// video of the same timestamp. A clock started at the first picture
+    /// therefore finds every one of the first audio buffers already in its past
+    /// and the renderer drops them: no sound for the first second. The gate
+    /// holds the clock until **decoded** audio reaches `marginMilliseconds` past
+    /// the first picture, and keeps the reader going meanwhile, because the
+    /// audio is behind the picture in the stream and a reader that stops never
+    /// sees it. It opens on whichever of three things comes first, and the
+    /// pipeline says which (`LiveEvent.clockStarted(by:)`).
+    ///
+    /// **A clock starts on a picture.** It starts at the first picture's time and
+    /// at no other, so a hold that has no picture yet (the sound came first, and
+    /// the pipeline's `load` stopped at the sound's cap before the first keyframe)
+    /// stays a hold, and the first picture starts the clock the moment it
+    /// anchors it — by the sound if that covers it already, else by the limit if
+    /// that has run out. A source with one track has nothing to wait for.
+    ///
+    /// **What a hold costs, in plain words.** While the clock is held the reader
+    /// goes on past *all* its caps, the ones a film shrinks under memory pressure
+    /// too; the hold's own cap below (`holdFrames`, `holdBytes`) **does not shrink
+    /// under memory pressure either**. A host that wants to react to pressure
+    /// during a hold does it itself: the memory guard of the app reads
+    /// `SoftwarePlaybackPipeline.pendingVideoBytes` and `decodedFootprint` for
+    /// that. Decoded audio collects meanwhile with **no count limit of its own**;
+    /// what bounds it is the length of the hold — at most `maxWaitMilliseconds`
+    /// of a live input once there is a picture (at 48 kHz, 1.5 s is about 0.6 MB
+    /// of stereo decoded, about 1.7 MB of 5.1) — and, indirectly, `holdFrames` /
+    /// `holdBytes`, which end the hold as soon as the pictures held reach them.
+    public struct Gate: Sendable, Equatable {
+
+        /// The audio must reach this far past the first picture, in
+        /// milliseconds of decoded audio, before the clock starts. It is what
+        /// keeps the first audio buffers ahead of the clock instead of behind it.
+        public var marginMilliseconds: Int
+
+        /// The longest the clock is held, in milliseconds from `play()`. A
+        /// channel whose audio does not come (or comes later than this) is
+        /// better with a picture and no sound than with neither. A clock cannot
+        /// start before there is a picture to start it on: when the limit runs
+        /// out with none, the hold goes on and the first picture starts the clock
+        /// (`GateOpener.timer`), so a source that shows no picture at all has no
+        /// deadline from this field — the host's own limit for that is what
+        /// ends it.
+        public var maxWaitMilliseconds: Int
+
+        /// The most decoded pictures the pipeline holds while the clock is held
+        /// (outside a hold the queue stops at four times `videoDepth`: 56 for
+        /// live). When the held pictures reach this the clock starts at once:
+        /// the first audio buffers are late and dropped, the sound sets in a
+        /// moment later — better than the reader standing still, which stops
+        /// it from ever seeing the audio. The same 96 whatever the memory
+        /// pressure: it does not shrink (see above).
+        public var holdFrames: Int
+
+        /// The same limit in bytes of decoded pictures, which is what matters
+        /// for a large picture: a frame is about 1.4 MB at 720p and about 3.1 MB
+        /// at 1080p, so 96 of them are about 130 MB and 300 MB, and this limit
+        /// is the one that binds there. Whichever of the two is reached first
+        /// opens the gate. 128 MiB whatever the memory pressure: it does not
+        /// shrink (see above).
+        public var holdBytes: Int
+
+        public init(
+            marginMilliseconds: Int = 250,
+            maxWaitMilliseconds: Int = 1500,
+            holdFrames: Int = 96,
+            holdBytes: Int = 128 << 20
+        ) {
+            self.marginMilliseconds = marginMilliseconds
+            self.maxWaitMilliseconds = maxWaitMilliseconds
+            self.holdFrames = holdFrames
+            self.holdBytes = holdBytes
+        }
+    }
+
     public init(
         analyzeDurationMicroseconds: Int = 500_000,
         probeSizeBytes: Int = 524_288,
         fpsProbeSize: Int = 3,
         lowDelayDecode: Bool = true,
         cpuSliceThreads: Int = 2,
+        pumpBackoffMilliseconds: Int = 5,
+        gate: Gate = Gate(),
+        videoDepth: Int = 14,
         skipUndecodableBeforeFirstKeyframe: Bool = true
     ) {
         self.analyzeDurationMicroseconds = analyzeDurationMicroseconds
@@ -82,6 +184,9 @@ public struct LiveTuning: Sendable, Equatable {
         self.fpsProbeSize = fpsProbeSize
         self.lowDelayDecode = lowDelayDecode
         self.cpuSliceThreads = cpuSliceThreads
+        self.pumpBackoffMilliseconds = pumpBackoffMilliseconds
+        self.gate = gate
+        self.videoDepth = videoDepth
         self.skipUndecodableBeforeFirstKeyframe = skipUndecodableBeforeFirstKeyframe
     }
 
