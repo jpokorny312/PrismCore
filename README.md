@@ -76,6 +76,7 @@ Shipping something on PrismCore? Open an issue and it gets listed here.
 | Scrub previews | `SeekPreviewService` decodes the keyframe covering any position into a `CGImage` for a custom player HUD — its own context, CPU-only, cached per keyframe, and independent of which engine is playing. The trick-play answer for sources with no server-generated previews |
 | Streaming | HTTP headers ride the demux connection (a Plex token, a WebDAV authorization), reconnect on dropped connections |
 | Custom input | A host that holds the bytes itself — an SMB mount through its own client, a debrid/torrent session, an encrypted store, a file inside a disc image — implements `PrismCoreInput` (`read` / `seek` / `length`) and passes a factory as `input:` to the session, the probe or `SeekPreviewService`. One instance per open, so the probe, the producer and a scrub preview never share a cursor; host errors surface as `PrismCoreInputError`. An input with no `length` is refused (`.notSeekable`) rather than serving a plan it cannot honour. Omit it and the engine reads exactly as before |
+| Live sources | A broadcast channel — one connection, no index, joined mid-stream — on the **software path**: a `LiveTuning` passed to `SourceProbe.openDetached(…, live:)` and to `SoftwarePlaybackPipeline(…, live:)` gives a short open, a join at the first keyframe, low-delay decode (H.264 / HEVC), a start gate that holds the clock until the sound covers the first picture, and `LiveEvent`s for the host's log. `nil` is a film, exactly as before. See *Live sources: joining a channel* |
 
 ## Quick start
 
@@ -671,6 +672,80 @@ planner, and is **never** written into the local keyframe sidecar. A map
 computed elsewhere and a map harvested by this machine's own read of the file
 are the same numbers with different provenance, and the disk must not lose the
 difference.
+
+### Live sources: joining a channel
+
+A broadcast channel is not a film: one connection, no index, no end, and a stream you
+join wherever it happens to be. The software path can play one. A host that does passes
+a `LiveTuning` — one measured combination, not a menu — to the probe and to the
+pipeline; a host that passes `nil` gets the film behaviour **exactly as it was**. `nil`
+is "not live", not "the default live tuning": every live branch stands behind
+`live != nil`, and a film takes no lock, timer, sleep or event it did not take before.
+
+```swift
+let tuning = LiveTuning()
+// 1. The probe: a URL whose server answers a plain 200 without range support
+//    (a relay in front of a tuner).
+let probed = try await SourceProbe.openDetached(url: relayURL, live: tuning)
+// 2. The software path, on the same tuning.
+let pipeline = SoftwarePlaybackPipeline(allowHardwareDecode: true, live: tuning)
+pipeline.onLiveEvent = { event in log(event) }              // before `load`; any thread
+try pipeline.load(probed: probed, audioStreamIndex: pick)   // the host's pick beats `av_find_best_stream`
+pipeline.play()                                             // once `load` has returned
+// 3. For a memory guard, readable from any thread:
+_ = (pipeline.pendingVideoBytes, pipeline.decodedFootprint)
+```
+
+A live source is a URL, not a `PrismCoreInput`: a custom input must have a `length` (it
+is refused with `.notSeekable` otherwise) and so can seek, and the rule for an input that
+cannot seek is not for it. What makes the pipeline adopt the probe's context instead of
+rewinding it is that libavformat reports the opened input as not seekable — which a plain
+`200` from a relay is.
+
+What the tuning changes, and only with `live != nil`:
+
+- **A short open.** `probesize` (512 KiB), `analyzeduration` (0.5 s) and `fpsprobesize`
+  (3) come from the tuning and from nowhere else; a film keeps 4 MB and 2 s. An input
+  that cannot seek is **adopted** as the probe left it — neither rewound nor opened a
+  second time (for a tuner either is a second subscription).
+- **A join where the stream is.** Video packets before the first keyframe never reach
+  the decoder; an audio packet the decoder rejects as invalid before its first buffer is
+  dropped, for at most 64 packets. After that an error is an error, as for a film.
+- **Low-delay decode for H.264 and HEVC only** (libavcodec's MPEG-2 decoder reads the
+  flag as "no B-frames" and would hand broadcast MPEG-2 out in decoding order), slice
+  threads on the CPU route, a feed loop that sleeps 5 ms instead of spinning when both
+  queues are full, and 14 pictures queued for the display layer instead of 6.
+- **A start gate.** A live multiplex carries a channel's audio 0.5 to 1 s later than the
+  picture of the same timestamp, so a clock started at the first picture would find the
+  first audio already in its past. The clock starts once, at the first picture's time,
+  on whichever comes first: decoded audio reaches 250 ms past it, 1.5 s have passed since
+  `play()`, or the pictures held meanwhile reach 96 frames or 128 MiB. A source with one
+  track has nothing to wait for. `play()` and `pause()` of a live source act from the
+  caller's thread (the feed queue sits in a blocking read).
+- **Events.** `onLiveEvent` delivers `LiveEvent` values: `firstStartablePacket`,
+  `firstPictureDecoded`, `firstPictureEnqueued`, `clockStarted(by:)`, `audioLate(count:)`,
+  `skippedPackets(video:audio:)` and `decoderFellBackToCPU(code:)` (VideoToolbox given up
+  on). They are numbers for a log: on any thread, never under a lock of the pipeline,
+  never for a film.
+
+What a host must know:
+
+- The hold's cap does **not** shrink under memory pressure, and the caps a film shrinks
+  are lifted during a hold: the host's guard reads `pendingVideoBytes` and
+  `decodedFootprint`.
+- `play()` and `pause()` of a live source during `load` are lost, not queued.
+- A live source cannot go back. The one seek there is, is a renderer's recovery
+  re-feeding the renderers from where the reader is.
+- Some events are absent by design in some cases, and the absence is then the signal: a
+  source whose sound never arrives reports no `skippedPackets`, one whose audio is never in
+  time reports no `audioLate`, one that never decoded on VideoToolbox reports no
+  `decoderFellBackToCPU` (the type's documentation has each case).
+- Two things the live work found are **not** live-only, and are in the changelog under
+  *Unreleased*: a picture deinterlaced by `bwdif` is shown at its own time (it was shown
+  at twice it), and a picture whose pixels are not square carries the shape of its pixel.
+
+None of it has run against a real tuner yet; the defaults are the measurements of a probe
+on an Apple TV 4K.
 
 ## Non-goals
 

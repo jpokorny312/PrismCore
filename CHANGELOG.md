@@ -53,6 +53,77 @@ source-compatible.)
   device, and the parts that need VideoToolbox are skipped on a machine that has none.
   Whether a real channel's failures come through these three calls is not examined.
 
+- **A software path that can start and run a live source: the start gate, `play()` and
+  `pause()` from the caller's thread, the hold, the feed loop's sleep, `LiveEvent`s and
+  the readable sizes (part 2 of 2: the start and the feed loop).** Additive, behind the
+  same `live` parameter as part 1: with `live` left at `nil` - which is every call that
+  exists - nothing changed: no gate, no event, no sleep, and no lock the film path did
+  not take before (pinned by `testAFilmPlaysAndPumpsAsBeforeWithoutLiveTuning`).
+
+  - **The clock does not start at the first picture** (`LiveTuning.Gate`). A live
+    multiplex carries a channel's audio 0.5 to 1 s later than the picture of the same
+    timestamp, so a clock started at the first picture finds the first audio buffers
+    already in its past and the renderer drops them: no sound for the first second. The
+    clock now starts, once, at the first picture's time and at no other, on whichever
+    comes first: decoded audio reaches 250 ms past the first picture (`.audio`), 1.5 s
+    have passed since `play()` (`.timer`), or the pictures held meanwhile reach 96 frames
+    or 128 MiB (`.holdCap`); `LiveEvent.clockStarted(by:)` says which. A source with one
+    track has nothing to wait for (`.noGate`). One with both tracks whose first picture
+    has not come when `play()` does holds, and the first picture starts the clock the
+    moment it anchors it, by the sound or the limit that was reached: a clock started
+    where there is no picture would be parked on the first picture when it comes, and
+    nothing would start it again
+    (`testAGateWithoutAnAnchorHoldsAndStartsTheClockAtTheAnchor`). The reader goes on
+    meanwhile, past every cap it has, because the audio is behind the picture in the
+    stream and a reader that stands still never sees it.
+  - **`play()` and `pause()` of a live source act from the caller's thread.** The feed
+    queue of a live source is parked inside `av_read_frame` and served them after about
+    half a second of audio had come in, which in the probe was half a second of black
+    screen between "ready" and the clock. A film's still go through the feed queue. A
+    live `play()` that finds a pipeline still `.loading` does nothing - the call is lost,
+    not queued - so a host calls it once `load` has returned. A live source cannot go
+    back; the one seek there is, is a renderer's recovery re-feeding the renderers from
+    where the reader is, and its end gives the clock back without overriding a `play()`
+    or `pause()` that came meanwhile and without starting a clock the gate is holding
+    (`testALivePlayOrPauseDuringARendererRecoveryIsNotOverwritten`). The gate is one state
+    machine under one lock, asked by four threads (the feed queue, the caller of
+    `play()` and `pause()`, the gate's timer, `stop()`); the lock order is the gate's,
+    then the pipeline's `stateLock`.
+  - **The feed loop sleeps** 5 ms (`pumpBackoffMilliseconds`) when both queues are at
+    their caps - AVFoundation calls the renderers' request block again at once while a
+    renderer is ready, which was a busy loop of 90 to 100 % of a core in the probe - and
+    queues 14 pictures (`videoDepth`) for the display layer instead of a film's 6.
+  - **`onLiveEvent` and `LiveEvent`**: `firstStartablePacket`, `firstPictureDecoded`,
+    `firstPictureEnqueued`, `clockStarted(by:)`, `audioLate(count:)` and
+    `skippedPackets(video:audio:)` (`decoderFellBackToCPU` has its entry above), once per
+    start, and none for a film. On whichever thread the event happens - the feed queue,
+    the caller of `play()`, or a global queue when the gate's timer starts the clock -
+    and never while the pipeline holds one of its locks. `skippedPackets` is also
+    reported when the audio decoder is given up on after 64 rejected packets, before the
+    error, with the audio count it gave up at.
+  - **`pendingVideoBytes` and `decodedFootprint`**: the bytes of decoded video waiting
+    for the display layer, and a lower bound of what the decoder side holds (on the CPU
+    route the conversion pool's floor, if that is more), readable from any thread for a
+    host's memory guard; `0` for a film.
+
+  **Not covered, said once.** The hold's cap (96 frames, 128 MiB) does not shrink under
+  memory pressure, and the caps a film shrinks under pressure are lifted during a hold:
+  what catches pressure there is the host's memory guard. Decoded audio collects during a
+  hold with no count limit of its own; the length of the hold bounds it (at 48 kHz, 1.5 s
+  is about 0.6 MB of stereo decoded, about 1.7 MB of 5.1). `audioLate` is not reported
+  when no audio buffer is ever in time (the run of late buffers is closed by the first
+  one that is, and nothing else closes it), and `skippedPackets` is not reported while the
+  audio join never ends (a source whose sound never arrives, for which the gate's time
+  limit starts the clock): the absence is how a host sees it. After a renderer recovery
+  that flushes the audio buffers during a hold, the gate keeps the end of the audio it had
+  decoded (`decodedAudioEnd`), so old sound could count as covering a new first picture
+  and open the gate early. The review of this change reasoned that no stream gets there (a
+  source that cannot seek refills forward, so the new anchor is not before the old one; one
+  that can seek goes back to about the old anchor) and that the effect would be that of the
+  hold cap - the sound sets in a moment later - and not a wrong clock; no test reaches it.
+  Nothing here ran on a device or against a real tuner, and the numbers are the probe's
+  measurements (an Apple TV 4K, device run 1202).
+
 - **A software path that can join a live source: `LiveTuning`,
   `SourceProbe.openDetached(…, live:)`, `SoftwarePlaybackPipeline(…, live:)` and
   `load(probed:audioStreamIndex:)` (part 1 of 2: the input and the audio pick).**
@@ -130,7 +201,7 @@ source-compatible.)
   consumes up to 120 packets that a live source does not give back: its start
   can come up to one GOP later than a progressive or MPEG-2 channel's
   (documented at the check, not measured). Part 2, the output side of a live
-  source, is not in this entry.
+  source, is the entry above this one.
 
 - **`PrismCoreSession.audioRenditions`: which audio rendition of the served
   master carries which source stream.** One `AudioRenditionInfo` per base
