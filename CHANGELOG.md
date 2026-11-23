@@ -634,6 +634,100 @@ source-compatible.)
   Tried and dropped: finer head segments (1 s, and at every keyframe of the
   first 4 s) did not change the start at all.
 
+- **The exception for long GOPs is held to the memory its segment takes.**
+  The entry above plans a gap over 60 s, and a segment that long is held in
+  memory by `FMP4SegmentWriter` while it is cut: about 1 GB for 134 s at
+  60 Mbit/s, 1.9 GB resident at the peak on the Mac - on an Apple TV a way to be
+  killed, and a planned film lets a jump into the credits land on it at once.
+  `SegmentPlan.keyframePlan` now grants the exception only when the
+  segment is estimated to fit: the longest gap times the source's average bytes per second may
+  not exceed a quarter (`LongGapBudget.maxShareOfAvailableMemory`) of
+  `os_proc_available_memory()` on iOS, tvOS and visionOS, read when the film is
+  planned. Over it, or with nothing to estimate from (neither the source's size
+  nor its bit rate is known), `keyframePlan` answers as it did before the
+  exception and the film plays in order: an EVENT playlist, no duration, no
+  seeking. That is all the budget decides: whether the film is planned, and
+  with it whether a jump lands on the long GOP at once. It does not decide what
+  `FMP4SegmentWriter` holds (see the last two paragraphs).
+
+  Every check is said once through `PrismCoreLog`, granted or refused: the
+  longest gap in seconds, the estimated segment, the budget and the memory
+  available in MiB, nothing that names a film. The figure of
+  `os_proc_available_memory()` is thus on record also for a film that is
+  planned. The Mac has no such call and gets no budget, and neither do an
+  iPhone or iPad app running on a Mac (`ProcessInfo.isiOSAppOnMac`) and Mac
+  Catalyst: there the call runs but nothing says what its figure means against
+  a Mac's memory, and a 0 would be "never planned", a step back from the entry
+  above exactly where 1.9 GB was measured and borne. The exception is granted
+  there exactly as before (its line carries the gap alone), so `prismcore-cli`
+  on a Mac cannot show a refusal. The decision is a pure function in code that
+  compiles everywhere, `LongGapBudget.deviceFigure`, which a test reaches
+  without a device.
+
+  The estimate is the source's size over the container's duration (`avio_size`,
+  the transport's own answer: HTTP, a file or a host input alike), the
+  container's bit rate over eight when no size is known. On the real file of
+  2026-11-06 that is 47.6 GB over 5257 s = 9.05 MB/s, so its 134 s gap is
+  estimated at 1.21 GB against the 1.0 GB the segment is: the safe side for the
+  estimate, not for the peak (these are the numbers of the entry above, not a
+  new measurement). The size, the
+  bit rate and the memory are all read only when a gap over the cap needs the
+  exception, after every other condition of it has passed: a film with no gap
+  over 60 s reads none of them, says nothing and is planned exactly as before,
+  and `keyframePlan(longGapBudget:)` is `nil` by default, so the five tests of
+  the entry above run without a budget and are unchanged.
+  `os_proc_available_memory()` returns 0 for a process that is not an app or is
+  over its limit (Apple's header); that is a budget of nothing and the film
+  plays in order.
+
+  Pinned by 15 tests in `LongGapBudgetTests`, each refusal paired in its own
+  test with the same index planned: under and over the budget, the boundary
+  (exactly the budget is planned, one byte more is not), a budget with no
+  estimate, no figure for the memory, the quarter itself (1 GiB refuses the
+  134 s gap at 60 Mbit/s, 8 GiB takes it), an ordinary film that never reads
+  the memory or the size and says nothing (counted), a budget that is asked
+  last (not for a caller without the proof, a partial map or a gap beyond five
+  minutes), the line of every check with its figures (one per check, a grant
+  too), the estimate, the whole chain through a real source's size and
+  duration, and the device's figure (a Mac gets none and the OS is not asked,
+  a device gets what the OS says, a 0 grants nothing, the figure decides).
+
+  *What is not shown.* Nothing ran on a device or a simulator: that
+  `os_proc_available_memory()` and `isiOSAppOnMac` compile for iOS, tvOS and
+  visionOS, and that the file compiles for Mac Catalyst, was checked by a type
+  check against those SDKs, and what the call returns on an Apple TV when a
+  film starts was not looked at. That an iOS app running on a Mac reads
+  `isiOSAppOnMac` as true was not run. The Catalyst branch ran once, in a
+  throwaway command-line process built for Mac Catalyst and kept outside the
+  repo: the wrapper answered no figure there, while `os_proc_available_memory()`
+  itself answered 0 for that process (not an app, Apple's header); what it says
+  for a Catalyst app was not looked at. A simulator asks the OS like a device
+  (`os(iOS)` is true there, `isiOSAppOnMac` is false), and what
+  `os_proc_available_memory()` returns for an app in a simulator was not looked
+  at either: if it is 0, a simulator plans no film with a gap over 60 s and plays
+  it in order, as before the entry above. The tests reach the macOS wrapper and
+  the pure function behind all three. The estimate is an average: the credits
+  are near-static, so their own rate is below it, and a gap of 60 s or less is
+  not held to any budget at all (a 60 s GOP at 100 Mbit/s is a segment of
+  750 MB, as it was). And the budget decides only whether the film is planned,
+  not what `FMP4SegmentWriter` holds: the sequential shape makes the same cuts
+  (the entry above), so it holds the same segment when its producer reaches the
+  credits.
+
+  *Known (a reader's assessment of the code, not measured).* The peak is
+  probably nearer twice the segment than once: the mov muxer in fragment mode
+  keeps a fragment's `mdat` in a buffer of its own and the sink gets the bytes
+  when the fragment is flushed, and `takeBufferedBytes` (in
+  `FMP4SegmentWriter.swift`) then reserves the segment's capacity again for the
+  next one. That would fit the 1.9 GB resident for a segment of about 1 GB,
+  and it would mean that a segment at the budget's limit takes about half of
+  the memory available, not a quarter. And the quarter, with the numbers above,
+  plans the real file (1.21 GB estimated, 1.13 GiB) only from about 4.5 GiB
+  available: on an Apple TV practically never. There the budget restores for
+  that file the behaviour before the entry above (played in order: no duration,
+  no seeking, a resume begins at 0:00). The share is not changed here; the line
+  each check now says gives the figure a test on an Apple TV needs to retune it.
+
 - **A seek left the PGS decoder in its old epoch.** `BitmapSubtitleDecoder.flush()`
   called `avcodec_flush_buffers`, which only calls the codec's own flush hook,
   and libavcodec 62's PGS decoder does not clear its objects and palettes on
