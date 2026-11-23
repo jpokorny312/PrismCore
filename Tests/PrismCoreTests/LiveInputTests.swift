@@ -84,9 +84,11 @@ struct LiveInputTests {
     /// Play to the end of the source, or to the failure: the renderers are the
     /// test's, so "playing" is `playOut()` until the feed loop has read all
     /// there is (it then asks the clock for the end) or has given up. The feed
-    /// queue is waited for before every pull — the stand-in renderers call the
-    /// pipeline's pull block on the calling thread, which must not overlap the
-    /// feed queue's own work.
+    /// queue is waited for before every pull, so that what the loop reads (the
+    /// state, the timeline's pending boundary) has settled; the pull itself is
+    /// the stand-in renderers' `playOut()`, which runs the pipeline's pull block
+    /// on the queue the pipeline gave them, as a real renderer's callback does —
+    /// it never overlaps the feed queue's own work.
     private func playToTheEnd(_ rig: Rig, limit: Int = 800) {
         rig.pipeline.play()
         rig.pipeline.waitForFeedQueue()
