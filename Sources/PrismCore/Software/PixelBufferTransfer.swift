@@ -96,7 +96,7 @@ final class PixelBufferTransfer {
             kCFAllocatorDefault,
             // A pool without a minimum count still allocates on demand; the
             // floor just keeps a decode-ahead window's worth warm.
-            [kCVPixelBufferPoolMinimumBufferCountKey: 6] as CFDictionary,
+            [kCVPixelBufferPoolMinimumBufferCountKey: Self.minimumBufferCount] as CFDictionary,
             attributes as CFDictionary,
             &pool
         )
@@ -138,6 +138,10 @@ final class PixelBufferTransfer {
     }
 
     static let conversionThreads = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))
+
+    /// The buffers the pool keeps allocated. Named because a live pipeline's
+    /// `decodedFootprint` counts them (`HeldPictureGauge`).
+    static let minimumBufferCount = 6
 
     /// Memory pressure: give back every buffer the pool holds that no frame
     /// references. The pool refills on demand, so the cost is one allocation
