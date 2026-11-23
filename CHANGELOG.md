@@ -10,6 +10,49 @@ source-compatible.)
 
 ### Added
 
+- **The host is told when VideoToolbox is given up on: `LiveEvent.decoderFellBackToCPU(code:)`.**
+  When a hardware decode fails, `SoftwareVideoDecoder` reopens on the CPU and goes
+  on - and said nothing, so a channel that went from the hardware to the CPU could
+  only be noticed by reading `routeDescription` at the right moment.
+  `recoverFromHardwareFailure` now takes the error code of the libavcodec call that
+  failed (`code: Int32`, required, from all three places that make it:
+  `avcodec_send_packet`, `avcodec_receive_frame`, and `avcodec_receive_frame` at the
+  end of the stream) and reports it through a new decoder callback,
+  `onHardwareFallback: (@Sendable (Int32) -> Void)?`, which the pipeline sets for a
+  **live** source only and forwards as `LiveEvent.decoderFellBackToCPU(code:)` to
+  `onLiveEvent`. A film's decoder has no callback and a film has no events, as
+  before. `LiveEvent` is itself unreleased, so no host has a `switch` over it that
+  the new case could break.
+
+  What does not change is the fall back itself: the same condition (on the hardware
+  route, and not given up on already), the same reopen on the CPU, the same latch
+  (`hardwareAbandoned`) that keeps the decoder from trying the hardware again. The
+  event is said once, **after** the CPU decoder is open - a reopen that fails throws
+  and nothing fell back to anything - from the feed queue, inside the decode call,
+  under no lock of the decoder's or the pipeline's, so the host's closure may read
+  both (`onLiveEvent` already promised that). A source that never decoded on the
+  hardware (the codec has none, the machine has none, `allowHardwareDecode` is off,
+  or the CPU deinterlacer took it) says nothing, and a failure after the fall back
+  is an error and not a second report. The code is libavcodec's, for a log: the
+  broken packet of the test comes back as `AVERROR_INVALIDDATA`.
+
+  Pinned by `testTheFallbackToTheCPUIsReportedWithItsCode`: the real fall back on
+  this Mac's VideoToolbox, made by a packet of 64 bytes of 0xFF, with the code the
+  failing call returned, once, and nothing when the decoder is on the CPU from the
+  start (the counter-proof) or fails again afterwards; the seam called with a code
+  that is the test's own, which must come out unchanged and only after the CPU is
+  open; the pipeline's event for a live source, read from another thread inside the
+  callback so that a lock held would show, and none for the same source as a film
+  or for a live source on the CPU; and a scan of the decoder's source for the three
+  places, with controls that show it catches a call without a code, with a constant,
+  with another call's variable, and one hiding behind a comment.
+
+  *What is not shown.* Only the `avcodec_send_packet` place was made to fail (that
+  is where a broken packet fails on the hardware route); the two `avcodec_receive_frame`
+  places are covered by the scan of the source, not by a run. Nothing here ran on a
+  device, and the parts that need VideoToolbox are skipped on a machine that has none.
+  Whether a real channel's failures come through these three calls is not examined.
+
 - **A software path that can join a live source: `LiveTuning`,
   `SourceProbe.openDetached(…, live:)`, `SoftwarePlaybackPipeline(…, live:)` and
   `load(probed:audioStreamIndex:)` (part 1 of 2: the input and the audio pick).**

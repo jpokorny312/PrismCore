@@ -518,4 +518,231 @@ struct UniversalVideoTests {
         let squeezed = try Frame(width: 720, height: 576, pts: 0, duration: 1, sampleAspectRatio: ratio(16, 15))
         #expect(aspectOfBuffer(try square.makeSampleBuffer(from: squeezed.pointer)) == nil)
     }
+
+    // MARK: - The fall back to the CPU
+
+    /// The codes a decoder reported, in the order it reported them; written from the thread that feeds
+    /// the decoder and read from the test's.
+    private final class CodeLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [Int32] = []
+        func record(_ code: Int32) { lock.withLock { stored.append(code) } }
+        var codes: [Int32] { lock.withLock { stored } }
+    }
+
+    /// A decoder on a fixture's first video stream, made the way the pipeline makes one. (The decoder
+    /// keeps a copy of the parameters, so the demuxer they were read from is closed again.)
+    private func fixtureDecoder(
+        _ name: String, allowHardware: Bool, onHardwareFallback: (@Sendable (Int32) -> Void)? = nil
+    ) throws -> SoftwareVideoDecoder {
+        var input: UnsafeMutablePointer<AVFormatContext>?
+        try FFmpegError.check(avformat_open_input(&input, try fixture(name).path, nil, nil), "avformat_open_input")
+        defer { avformat_close_input(&input) }
+        let context = try #require(input)
+        try FFmpegError.check(avformat_find_stream_info(context, nil), "avformat_find_stream_info")
+        let index = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+        let stream = try #require(context.pointee.streams[Int(index)])
+        return try SoftwareVideoDecoder(
+            codecpar: stream.pointee.codecpar, timeBase: stream.pointee.time_base,
+            averageFrameRate: stream.pointee.avg_frame_rate, sampleAspectRatio: stream.pointee.sample_aspect_ratio,
+            allowHardware: allowHardware, onHardwareFallback: onHardwareFallback
+        )
+    }
+
+    /// A packet no H.264 decoder can use — 64 bytes of 0xFF — the way a hardware decode is made to fail.
+    private func withBrokenPacket(_ body: (UnsafeMutablePointer<AVPacket>) throws -> Void) throws {
+        var packet = av_packet_alloc()
+        defer { av_packet_free(&packet) }
+        let allocated = try #require(packet)
+        try FFmpegError.check(av_new_packet(allocated, 64), "av_new_packet")
+        memset(allocated.pointee.data, 0xFF, 64)
+        try body(allocated)
+    }
+
+    /// The calls of `recoverFromHardwareFailure` in Swift source, `//` comments left out, each with what
+    /// it is given and whether that is the code of the check right above it: `code: x`, where one of the
+    /// three lines before the call compares that very `x` with 0 (`if sendResult < 0`). The definition
+    /// is not a call. Found by looking at lines, which is all it knows of Swift.
+    private func recoveryCalls(in source: String) -> [(argument: String, passesItsCode: Bool)] {
+        let lines = source.components(separatedBy: "\n").map { line -> String in
+            line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line
+        }
+        var calls: [(argument: String, passesItsCode: Bool)] = []
+        for (index, line) in lines.enumerated() {
+            guard let start = line.range(of: "recoverFromHardwareFailure("), !line.contains("func ") else { continue }
+            let rest = line[start.upperBound...]
+            let argument = rest.firstIndex(of: ")").map { String(rest[..<$0]) } ?? String(rest)
+            var passes = false
+            if argument.hasPrefix("code: ") {
+                let name = argument.dropFirst("code: ".count).trimmingCharacters(in: .whitespaces)
+                let above = lines[max(0, index - 3)..<index].joined(separator: "\n")
+                passes = !name.isEmpty && above.contains("\(name) < 0")
+            }
+            calls.append((argument, passes))
+        }
+        return calls
+    }
+
+    @Test("The fall back to the CPU is reported with its code: by the decoder, by the pipeline (live only), and from every place that makes it")
+    func testTheFallbackToTheCPUIsReportedWithItsCode() throws {
+        // What the failing call returns for the broken packet: the library's "invalid data". (A CPU decoder
+        // with frame threads takes the packet and says so later, if at all; one without them, and the
+        // VideoToolbox route, say it at once - the live CPU pipeline below is such a one, and returns it too.)
+        let invalidData = swift_AVERROR_INVALIDDATA()
+
+        // The counter-proof of everything below: a decoder that is on the CPU from the start has nothing to
+        // fall back from, and reports nothing, whatever it makes of the packet.
+        let bare = CodeLog()
+        let cpu = try fixtureDecoder("h264_aac.mkv", allowHardware: false, onHardwareFallback: { bare.record($0) })
+        defer { cpu.close() }
+        try withBrokenPacket { packet in
+            _ = try? cpu.decode(packet, emit: { _ in })
+            _ = try? cpu.decode(nil, emit: { _ in })
+        }
+        #expect(bare.codes.isEmpty, "a decoder that was never on the hardware reported \(bare.codes)")
+
+        // --- The decoder, with a hardware decode that fails (where this machine has VideoToolbox to fail) ---
+        let told = CodeLog()
+        let hardware = try fixtureDecoder("h264_aac.mkv", allowHardware: true, onHardwareFallback: { told.record($0) })
+        defer { hardware.close() }
+        if hardware.route == .videoToolboxZeroCopy {
+            #expect(told.codes.isEmpty, "nothing has failed yet")
+            try withBrokenPacket { packet in
+                try hardware.decode(packet, emit: { _ in })
+                #expect(hardware.route == .softwareCopy, "the broken packet did not fail the hardware decode: no fallback was made")
+                // Once, and with the code the failing call returned.
+                #expect(told.codes == [invalidData], "told \(told.codes), the failing call returns \(invalidData)")
+                // The latch is as it was: the decoder stays on the CPU, and a failure there is not a fall
+                // back, so it reports nothing more, whether it is an error or not.
+                _ = try? hardware.decode(packet, emit: { _ in })
+                _ = try? hardware.decode(nil, emit: { _ in })
+                #expect(hardware.route == .softwareCopy)
+                #expect(told.codes == [invalidData], "a failure on the CPU reported again: \(told.codes)")
+            }
+
+            // The seam itself, with a code that is nobody's but the test's: whatever it is given is what
+            // it tells, once — and when it tells, the CPU decoder is already open: the callback reads
+            // the decoder's route, which a report made before the reopen would find still on the hardware.
+            final class Hearing: @unchecked Sendable {
+                private let lock = NSLock()
+                private var stored: [(code: Int32, route: String)] = []
+                var decoder: SoftwareVideoDecoder?
+                func hear(_ code: Int32) {
+                    let route = decoder?.routeDescription ?? "no decoder"
+                    lock.withLock { stored.append((code, route)) }
+                }
+                var heard: [(code: Int32, route: String)] { lock.withLock { stored } }
+            }
+            let hearing = Hearing()
+            let seam = try fixtureDecoder("h264_aac.mkv", allowHardware: true, onHardwareFallback: { hearing.hear($0) })
+            hearing.decoder = seam
+            defer { seam.close() }
+            #expect(seam.route == .videoToolboxZeroCopy)
+            let sentinel: Int32 = -559_038_737
+            #expect(try seam.recoverFromHardwareFailure(code: sentinel))
+            #expect(hearing.heard.map(\.code) == [sentinel], "the seam told \(hearing.heard)")
+            let routeWhenTold = hearing.heard.first?.route ?? ""
+            #expect(routeWhenTold.contains("libavcodec") && !routeWhenTold.contains("videotoolbox"), "told while the decoder was still \(routeWhenTold)")
+            #expect(seam.route == .softwareCopy)
+            // …and the latch holds: a decoder that has given up has nothing more to give up.
+            #expect(try seam.recoverFromHardwareFailure(code: sentinel) == false)
+            #expect(hearing.heard.count == 1)
+        }
+        // A decoder on the CPU from the start, through the seam: not a fallback, nothing said.
+        #expect(try cpu.recoverFromHardwareFailure(code: -1) == false)
+        #expect(bare.codes.isEmpty)
+
+        // --- The pipeline: the event comes out of `onLiveEvent`, for a live source only ---
+        /// - Parameter probe: when given, the callback reads the pipeline from another thread, as a
+        ///   host's callback may, each time it is told about a fall back: a pipeline that told it while
+        ///   it held one of its locks would leave that thread waiting (`CallbackProbe`).
+        func load(
+            live: LiveTuning?, hardware: Bool, _ events: EventLog, probe: CallbackProbe? = nil
+        ) throws -> SoftwarePlaybackPipeline {
+            let pipeline = SoftwarePlaybackPipeline(
+                videoSink: RecordingVideoSink(), audioSink: RecordingAudioSink(), timeline: RecordingTimeline(),
+                allowHardwareDecode: hardware, live: live
+            )
+            pipeline.onLiveEvent = { [weak pipeline] event in
+                events.record(event)
+                guard let probe, case .decoderFellBackToCPU = event, let pipeline else { return }
+                probe.read {
+                    _ = pipeline.state
+                    _ = pipeline.skippedPackets
+                    _ = pipeline.pendingVideoBytes
+                    _ = pipeline.decodedFootprint
+                    _ = pipeline.startGateForTesting?.snapshot
+                }
+            }
+            try pipeline.load(url: try fixture("h264_aac.mkv"))
+            pipeline.waitForFeedQueue()
+            return pipeline
+        }
+        func fallbacks(_ events: EventLog) -> [LiveEvent] {
+            events.events.filter { if case .decoderFellBackToCPU = $0 { return true } else { return false } }
+        }
+
+        let liveEvents = EventLog()
+        let hostReads = CallbackProbe()
+        let channel = try load(live: LiveTuning(), hardware: true, liveEvents, probe: hostReads)
+        defer { channel.stop() }
+        if channel.routeDescription.contains("videotoolbox") {
+            try withBrokenPacket { packet in
+                let delivered = try channel.decodeVideoPacketForTesting(packet)
+                #expect(delivered, "the pipeline has no video decoder")
+            }
+            #expect(fallbacks(liveEvents) == [.decoderFellBackToCPU(code: invalidData)], "\(liveEvents.events)")
+            // Told under no lock of the pipeline: the host's reads of it, from another thread, came back.
+            #expect(hostReads.outcomes == [true], "the pipeline's state could not be read from the callback: \(hostReads.outcomes)")
+            #expect(channel.routeDescription.contains("videotoolbox") == false, "\(channel.routeDescription)")
+
+            // The same source as a film: the decoder falls back all the same — it is the same decoder —
+            // and nobody is told, because a film has no events at all.
+            let filmEvents = EventLog()
+            let film = try load(live: nil, hardware: true, filmEvents)
+            defer { film.stop() }
+            #expect(film.routeDescription.contains("videotoolbox"), "the film did not start on the hardware: \(film.routeDescription)")
+            try withBrokenPacket { packet in
+                let delivered = try film.decodeVideoPacketForTesting(packet)
+                #expect(delivered, "the film has no video decoder")
+            }
+            #expect(film.routeDescription.contains("videotoolbox") == false, "the film's decoder did not fall back: \(film.routeDescription)")
+            #expect(filmEvents.events.isEmpty, "a film was told \(filmEvents.events)")
+        }
+        // A live source on the CPU has no hardware to give up: its broken packet is an error, with no event.
+        let cpuEvents = EventLog()
+        let onTheCPU = try load(live: LiveTuning(), hardware: false, cpuEvents)
+        defer { onTheCPU.stop() }
+        try withBrokenPacket { packet in
+            do { _ = try onTheCPU.decodeVideoPacketForTesting(packet); Issue.record("the CPU pipeline took a packet of 0xFF") }
+            catch let error as FFmpegError { #expect(error.code == invalidData) }
+        }
+        #expect(fallbacks(cpuEvents).isEmpty, "\(cpuEvents.events)")
+
+        // --- Every place that makes the fall back says why: the source is read, because the three calls
+        // are three places a failing call can be, and a test cannot make each of them fail on its own ---
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(
+            contentsOf: root.appendingPathComponent("Sources/PrismCore/Software/SoftwareVideoDecoder.swift"), encoding: .utf8
+        )
+        let calls = recoveryCalls(in: source)
+        #expect(calls.count == 3, "the decoder has \(calls.count) places that recover from a hardware failure, the scan expects send, receive and the end of the stream: \(calls)")
+        for call in calls {
+            #expect(call.passesItsCode, "a recovery without the code of the call that failed: recoverFromHardwareFailure(\(call.argument))")
+        }
+        #expect(source.contains("func recoverFromHardwareFailure(code: Int32)"), "the code must be a required argument, or a call can leave it out")
+        // The control: the same scan finds each way of getting it wrong — and is not fooled by a comment.
+        let none = "    if result < 0 {\n        if try recoverFromHardwareFailure() { return }\n    }"
+        let constant = "    if result < 0 {\n        if try recoverFromHardwareFailure(code: 0) { return }\n    }"
+        let other = "    if sendResult < 0 {\n        if try recoverFromHardwareFailure(code: result) { return }\n    }"
+        let unchecked = "    let result = avcodec_receive_frame(context, frame)\n    if try recoverFromHardwareFailure(code: result) { return }"
+        let right = "    if result < 0 {\n        if try recoverFromHardwareFailure(code: result) { return }\n    }"
+        let hiding = "    if result < 0 {\n        if try recoverFromHardwareFailure() { return } // recoverFromHardwareFailure(code: result)\n    }"
+        #expect(recoveryCalls(in: none).map(\.passesItsCode) == [false])
+        #expect(recoveryCalls(in: constant).map(\.passesItsCode) == [false])
+        #expect(recoveryCalls(in: other).map(\.passesItsCode) == [false])
+        #expect(recoveryCalls(in: unchecked).map(\.passesItsCode) == [false])
+        #expect(recoveryCalls(in: right).map(\.passesItsCode) == [true])
+        #expect(recoveryCalls(in: hiding).map(\.passesItsCode) == [false], "a call with no code must not hide behind a comment that has one")
+    }
 }

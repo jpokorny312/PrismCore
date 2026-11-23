@@ -110,6 +110,12 @@ final class SoftwareVideoDecoder {
     /// A live source's decoder settings (`LiveTuning`); `nil` is a film, whose
     /// codec context is configured exactly as it always was.
     private let live: LiveTuning?
+    /// Told, with libavcodec's error code, that the hardware decoder was given
+    /// up on and the stream goes on in software (`recoverFromHardwareFailure`).
+    /// A `let` set at the init and never changed, so that reading it from the
+    /// feed queue takes no lock and nothing can race it; `nil` for a decoder
+    /// whose owner has no use for the news (a film, or a test).
+    private let onHardwareFallback: (@Sendable (Int32) -> Void)?
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var hardwareDeviceContext: UnsafeMutablePointer<AVBufferRef>?
@@ -275,6 +281,11 @@ final class SoftwareVideoDecoder {
     ///     mixed content passes its progressive stretches through untouched.
     ///   - live: a live source's low-delay flag and CPU slice threads
     ///     (`LiveTuning`); `nil` for a film.
+    ///   - onHardwareFallback: called once, with the error code of the call that
+    ///     failed, when a hardware decode fails and the decoder reopens on the
+    ///     CPU. It runs on the thread that feeds the decoder, **after** the CPU
+    ///     context is open and under no lock of the decoder's, and must not
+    ///     touch the decoder. `nil`: nobody is told.
     init(
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
@@ -282,9 +293,11 @@ final class SoftwareVideoDecoder {
         sampleAspectRatio: AVRational = AVRational(num: 0, den: 1),
         allowHardware: Bool = true,
         deinterlace: Bool = false,
-        live: LiveTuning? = nil
+        live: LiveTuning? = nil,
+        onHardwareFallback: (@Sendable (Int32) -> Void)? = nil
     ) throws {
         self.live = live
+        self.onHardwareFallback = onHardwareFallback
         self.codecID = codecpar.pointee.codec_id
         self.codecName = avcodec_get_name(codecID).map { String(cString: $0) } ?? "unknown"
         self.timeBase = timeBase
@@ -463,7 +476,7 @@ final class SoftwareVideoDecoder {
         guard let context = codecContext else { return }
         let sendResult = avcodec_send_packet(context, packet)
         if sendResult < 0, sendResult != swift_AVERROR(EAGAIN), sendResult != swift_AVERROR_EOF() {
-            if try recoverFromHardwareFailure() { return }
+            if try recoverFromHardwareFailure(code: sendResult) { return }
             throw FFmpegError(code: sendResult, operation: "avcodec_send_packet(video)")
         }
         try drain(emit: emit)
@@ -499,7 +512,7 @@ final class SoftwareVideoDecoder {
         }
         if result == swift_AVERROR(EAGAIN) { return true }
         if result < 0 {
-            if try recoverFromHardwareFailure() { return false }
+            if try recoverFromHardwareFailure(code: result) { return false }
             throw FFmpegError(code: result, operation: "avcodec_receive_frame(video, EOF)")
         }
         defer { av_frame_unref(frame) }
@@ -544,7 +557,7 @@ final class SoftwareVideoDecoder {
             }
             if result == swift_AVERROR(EAGAIN) { return }
             if result < 0 {
-                if try recoverFromHardwareFailure() { return }
+                if try recoverFromHardwareFailure(code: result) { return }
                 throw FFmpegError(code: result, operation: "avcodec_receive_frame(video)")
             }
             defer { av_frame_unref(frame) }
@@ -733,7 +746,15 @@ final class SoftwareVideoDecoder {
 
     /// If we were on the hardware route, abandon it and reopen in software.
     /// Returns true when the caller should treat the failing call as handled.
-    private func recoverFromHardwareFailure() throws -> Bool {
+    ///
+    /// - Parameter code: the error the failing libavcodec call returned. It is
+    ///   what the owner is told (`onHardwareFallback`) when the fallback happens,
+    ///   so that the cost of VideoToolbox giving up reaches a log with its reason;
+    ///   every call site passes the one it is looking at. A call that finds the
+    ///   decoder already on the CPU (or never on the hardware) is not a fallback
+    ///   and reports nothing. Internal, not private, for the test that calls the
+    ///   seam with a code of its own.
+    func recoverFromHardwareFailure(code: Int32) throws -> Bool {
         guard route == .videoToolboxZeroCopy, !hardwareAbandoned else { return false }
         hardwareAbandoned = true
         // The hardware context's description goes with it; the CPU one is made
@@ -751,6 +772,11 @@ final class SoftwareVideoDecoder {
         transfer = nil
         formatDescription = nil
         try openContext(hardware: false)
+        // Said once the CPU context is open - a fallback that failed to open
+        // throws instead, and nothing fell back to anything - and from here, on
+        // the queue that feeds the decoder, outside every lock of this class:
+        // the owner may read what the decoder says about its route.
+        onHardwareFallback?(code)
         return true
     }
 
