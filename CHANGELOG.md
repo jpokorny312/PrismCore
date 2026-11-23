@@ -381,6 +381,49 @@ source-compatible.)
 
 ### Fixed
 
+- **A deinterlaced picture is shown at its own time, not at twice it.** `bwdif`
+  and `yadif` in field mode put out two pictures for each one they take, and to
+  make room for the second they halve the time base of their output and double
+  the timestamps to match. `SoftwareVideoDecoder` read what came out in the
+  *stream's* time base, so every deinterlaced picture carried twice its time and
+  the picture ran at half speed against the sound. Measured on
+  `h264_interlaced.mkv` (25 fps, 75 frames, a Matroska of 1/1000): the graph's
+  time base is 1/2000, and the 150 pictures were stamped 0, 0.04, 0.08 … 5.96 s
+  for a stream that ends at 2.96 s, each with a duration of 40 ms where a field
+  lasts 20. The live probe (`claude/live-probe`, `37b1445`) found it on a channel
+  and fixed it behind an environment switch; this is the fix without the switch,
+  because it is right for every source.
+
+  Each frame is now read in the time base its graph says it was stamped in
+  (`av_buffersink_get_time_base`) - the pictures that come out as the stream is
+  read and the tail that comes out at its end (the probe fixed only the first).
+  The stream's own time base is not the unit it is converted to first, on
+  purpose: that conversion rounds to whole ticks, and in a coarse base (1/25, as
+  in an interlaced MXF or AVI) it puts the second field of a frame on the first
+  field of the next, two pictures at one time
+  (`testTheSecondFieldOfAFrameInACoarseTimeBaseIsNotRoundedOntoTheNextFrame`).
+
+  Who it concerns: a source whose field order is *declared* interlaced (tt, bb,
+  tb or bt) and that plays on the software path, a film as much as a channel -
+  and also one whose frames are all progressive, because the filter passes those
+  on one for one and doubles their timestamps just the same
+  (`h264_flagged_progressive.mkv`: 7.9 s long, its last picture shown at 15.9 s).
+  Who it does not: a source with no declared field order builds no filter, and
+  its pictures carry the very `CMTime` they always did, value and time scale; the
+  remux path has no software decoder to stamp anything. Pinned by
+  `testDeinterlacedFramesKeepTheStreamsTimeBase`: the first picture of each frame
+  at the packet's time, the second half a frame later, both lasting half a frame,
+  the last one within a frame of the stream's end, and - in the same test - the
+  declared-but-progressive stream coming out at its packets' times and the stream
+  that never meets the filter coming out unchanged.
+
+  *What is not shown.* Nothing here ran on a device. `yadif_videotoolbox` (the
+  GPU deinterlacer, which this FFmpeg build does not carry:
+  `SoftwareVideoDecoder.gpuDeinterlaceName` is `nil`) is covered by reading the
+  time base from the graph instead of assuming the CPU filter's, not by a run.
+  A frame without a `pts` takes the decoder's guess for its time, as it always
+  did; that case is not examined.
+
 - **A whole-file keyframe index with a few long GOPs is planned, not declined.**
   `SegmentPlan.keyframePlan` refused any index with a gap over 60 s
   (`maxTrustedGapSeconds`), and a declined index plays the SEQUENTIAL shape: an

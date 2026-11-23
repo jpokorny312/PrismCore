@@ -41,7 +41,10 @@ import Libavutil
 ///
 /// Timestamps are the stream's own, rescaled to `CMTime` on the stream time
 /// base: the pipeline's synchronizer is the master clock and both renderers
-/// must be on one timeline, so a zero-based video axis is not an option.
+/// must be on one timeline, so a zero-based video axis is not an option. A
+/// frame that went through the deinterlacer is the one exception to "on the
+/// stream time base", and only in the unit: it is read in the time base the
+/// filter stamped it in (`filteredTimeBase`), which lands on the same axis.
 final class SoftwareVideoDecoder {
 
     enum Failure: Error, CustomStringConvertible {
@@ -546,7 +549,12 @@ final class SoftwareVideoDecoder {
     // MARK: - Deinterlacing
 
     /// `decoded frame → bwdif → 0…2 progressive frames → emit`.
-    private func filterAndEmit(_ decoded: UnsafeMutablePointer<AVFrame>, emit: Emit) throws {
+    ///
+    /// Internal, not private, so a test can hand it frames it made itself: the
+    /// time base and the aspect ratio of what comes out are claims about this
+    /// function, and a stream that changes its shape in the middle is not one
+    /// the committed fixtures are.
+    func filterAndEmit(_ decoded: UnsafeMutablePointer<AVFrame>, emit: Emit) throws {
         if filterGraph == nil {
             try buildFilterGraph(for: decoded)
         }
@@ -560,7 +568,9 @@ final class SoftwareVideoDecoder {
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
             try FFmpegError.check(result, "av_buffersink_get_frame(bwdif)")
             defer { av_frame_unref(filteredFrame) }
-            let sampleBuffer = try makeSampleBuffer(from: filteredFrame)
+            let sampleBuffer = try makeSampleBuffer(
+                from: filteredFrame, stampedIn: filteredTimeBase(of: filterSink)
+            )
             try emit(sampleBuffer)
         }
     }
@@ -574,9 +584,37 @@ final class SoftwareVideoDecoder {
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
             try FFmpegError.check(result, "av_buffersink_get_frame(bwdif drain)")
             defer { av_frame_unref(filteredFrame) }
-            let sampleBuffer = try makeSampleBuffer(from: filteredFrame)
+            let sampleBuffer = try makeSampleBuffer(
+                from: filteredFrame, stampedIn: filteredTimeBase(of: filterSink)
+            )
             try emit(sampleBuffer)
         }
+    }
+
+    /// The time base the filter graph stamped the frames it put out in — which is
+    /// **not** the one it was given them in.
+    ///
+    /// `bwdif` and `yadif` in field mode put out two frames for every one they
+    /// take, and to make room for the second they halve the time base of their
+    /// output and double the timestamps to match. Measured on this FFmpeg
+    /// (`bwdif`, `mode=send_field`): a 25 fps stream in a time base of 1/1000
+    /// comes out as timestamps 0, 40, 80… in a time base of 1/2000, with a
+    /// duration of 40 ticks — a field, 20 ms. A timestamp read in the *stream's*
+    /// time base is then twice as late as it is, so every deinterlaced frame is
+    /// shown at twice its time and the picture runs at half speed against the
+    /// sound. The filter does it to a progressive frame it passes through
+    /// untouched just the same (`deint=interlaced`), so a stream that is merely
+    /// *declared* interlaced, with progressive frames, is hit too.
+    ///
+    /// The graph says which base it used; this is that answer, with the stream's
+    /// own as the fallback for a graph that gives none. `makeSampleBuffer` reads
+    /// each frame in it and does not first convert it into the stream's: that
+    /// conversion rounds to whole ticks, and in a coarse base (1/25, the MXF and
+    /// AVI of an interlaced source) it puts the second field of a frame on the
+    /// time of the next frame's first.
+    private func filteredTimeBase(of sink: UnsafeMutablePointer<AVFilterContext>) -> AVRational {
+        let base = av_buffersink_get_time_base(sink)
+        return base.num > 0 && base.den > 0 ? base : timeBase
     }
 
     /// buffer → deinterlacer → buffersink, dimensioned from a real decoded
@@ -707,7 +745,14 @@ final class SoftwareVideoDecoder {
 
     // MARK: - Frame → CMSampleBuffer
 
-    private func makeSampleBuffer(from frame: UnsafeMutablePointer<AVFrame>) throws -> CMSampleBuffer {
+    /// - Parameter frameTimeBase: the time base the frame's `pts` and `duration`
+    ///   are in. `nil` is the stream's own, which is what a frame straight from
+    ///   the decoder has; a frame out of the deinterlacer has its graph's
+    ///   (`filteredTimeBase`). Internal, not private, for the tests that make a
+    ///   frame by hand.
+    func makeSampleBuffer(
+        from frame: UnsafeMutablePointer<AVFrame>, stampedIn frameTimeBase: AVRational? = nil
+    ) throws -> CMSampleBuffer {
         let pixelBuffer = try pixelBuffer(for: frame)
 
         if formatDescription == nil
@@ -724,23 +769,17 @@ final class SoftwareVideoDecoder {
             formatDescription = description
         }
 
-        let rawPTS = frame.pointee.pts != swift_AV_NOPTS_VALUE()
-            ? frame.pointee.pts
-            : frame.pointee.best_effort_timestamp
+        let frameBase = frameTimeBase ?? timeBase
+        let hasPTS = frame.pointee.pts != swift_AV_NOPTS_VALUE()
+        let rawPTS = hasPTS ? frame.pointee.pts : frame.pointee.best_effort_timestamp
         let presentationTime: CMTime = rawPTS != swift_AV_NOPTS_VALUE()
-            // Time base straight into the CMTime: value = ticks × num,
-            // timescale = den, so the source's exact rational survives instead
-            // of going through a Double.
-            ? CMTime(
-                value: CMTimeValue(rawPTS * Int64(timeBase.num)),
-                timescale: CMTimeScale(timeBase.den)
-            )
+            // The frame's own timestamp is in the frame's time base; the
+            // decoder's guess (`best_effort_timestamp`) is in the stream's,
+            // which a filter does not touch.
+            ? Self.time(ofTicks: rawPTS, in: hasPTS ? frameBase : timeBase)
             : .invalid
         let duration: CMTime = frame.pointee.duration > 0
-            ? CMTime(
-                value: CMTimeValue(frame.pointee.duration * Int64(timeBase.num)),
-                timescale: CMTimeScale(timeBase.den)
-            )
+            ? Self.time(ofTicks: frame.pointee.duration, in: frameBase)
             : nominalFrameDuration
 
         var timing = CMSampleTimingInfo(
@@ -762,6 +801,13 @@ final class SoftwareVideoDecoder {
             throw Failure.sampleBufferCreationFailed(status)
         }
         return sampleBuffer
+    }
+
+    /// `ticks` of `base` as a `CMTime`: the time base straight into the `CMTime`
+    /// (value = ticks × num, timescale = den), so the source's exact rational
+    /// survives instead of going through a Double.
+    private static func time(ofTicks ticks: Int64, in base: AVRational) -> CMTime {
+        CMTime(value: CMTimeValue(ticks * Int64(base.num)), timescale: CMTimeScale(base.den))
     }
 
     /// The zero-copy fork: a VideoToolbox frame already *is* a `CVPixelBuffer`.
