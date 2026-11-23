@@ -78,8 +78,15 @@ public enum SourceOpenTuning {
     /// reconnect policy the demux side needs, the caps above and the protocol
     /// policy (`protocolWhitelist`, `maxRedirects`).
     ///
+    /// - Parameter live: the three analysis caps — `probesize`,
+    ///   `analyzeduration` and `fpsprobesize` — come from here **and only from
+    ///   here**. `nil` (every film) is the dictionary this function always
+    ///   made: the two caps above, and no `fpsprobesize` at all. The live
+    ///   values are passed in rather than read from anywhere, so that two
+    ///   opens in one process — a channel and a film — never see each other's.
+    ///
     /// Returns an owned dictionary — the caller frees it with `av_dict_free`.
-    static func makeOptions(httpHeaders: [String: String]) -> OpaquePointer? {
+    static func makeOptions(httpHeaders: [String: String], live: LiveTuning? = nil) -> OpaquePointer? {
         var options: OpaquePointer?
         applyProtocolPolicy(to: &options)
         if !httpHeaders.isEmpty {
@@ -96,8 +103,9 @@ public enum SourceOpenTuning {
         // but a duplicated Range request appeared in two runs of three, so
         // the round trips did not go down, and keep-alive semantics against
         // Plex/Jellyfin/Emby were an untested risk for no measured gain.
-        av_dict_set(&options, "probesize", String(probeSizeBytes), 0)
-        av_dict_set(&options, "analyzeduration", String(analyzeDurationMicroseconds), 0)
+        av_dict_set(&options, "probesize", String(live?.probeSizeBytes ?? probeSizeBytes), 0)
+        av_dict_set(&options, "analyzeduration", String(live?.analyzeDurationMicroseconds ?? analyzeDurationMicroseconds), 0)
+        if let live { av_dict_set(&options, "fpsprobesize", String(live.fpsProbeSize), 0) }
         return options
     }
 }

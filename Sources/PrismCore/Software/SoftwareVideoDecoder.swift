@@ -99,6 +99,9 @@ final class SoftwareVideoDecoder {
     /// synchronizer's stall detection reads better with a real one.
     private let nominalFrameDuration: CMTime
     private let allowHardware: Bool
+    /// A live source's decoder settings (`LiveTuning`); `nil` is a film, whose
+    /// codec context is configured exactly as it always was.
+    private let live: LiveTuning?
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var hardwareDeviceContext: UnsafeMutablePointer<AVBufferRef>?
@@ -143,6 +146,14 @@ final class SoftwareVideoDecoder {
     /// re-open never tries it again for this stream.
     private var hardwareAbandoned = false
 
+    /// The live suffix of `routeDescription` (`" [low delay, 2 slice threads]"`),
+    /// as a string made once per open of the codec context and read from any
+    /// thread under `descriptionLock` — see `liveDescription` for why it is not
+    /// read off the context when asked. Empty for a film, before the first open,
+    /// after `close()` and while a reopen has no context.
+    private let descriptionLock = NSLock()
+    private var storedLiveDescription = ""
+
     /// Human-readable route, e.g. `"vp9 → videotoolbox (zero-copy)"`.
     var routeDescription: String {
         let deinterlacer = wantsDeinterlace
@@ -150,10 +161,89 @@ final class SoftwareVideoDecoder {
             : ""
         switch route {
         case .videoToolboxZeroCopy:
-            return "\(codecName) → videotoolbox (zero-copy)\(deinterlacer)"
+            return "\(codecName) → videotoolbox (zero-copy)\(deinterlacer)\(liveDescription)"
         case .softwareCopy:
-            return "\(codecName) → libavcodec (CPU, one conversion copy per frame)\(deinterlacer)"
+            return "\(codecName) → libavcodec (CPU, one conversion copy per frame)\(deinterlacer)\(liveDescription)"
         }
+    }
+
+    /// What the open codec context is set to, read back **from the context** —
+    /// not from the configuration — so it says what the decoder is doing and
+    /// not what it was asked to: whether it decodes without reorder delay, and
+    /// the threading that is actually active (`activeThreadType` is
+    /// `FF_THREAD_FRAME` or `FF_THREAD_SLICE`, or 0 for a single thread).
+    /// `nil` before the context is open and after `close()`.
+    ///
+    /// **Only on the feed queue** (in a test: on the thread that owns the
+    /// decoder). This dereferences the context, which `close()` and the CPU
+    /// reopen in `recoverFromHardwareFailure` free on that queue. A host asks
+    /// `routeDescription` from its own thread, and that never comes through here.
+    var contextSettings: (lowDelay: Bool, activeThreadType: Int32, threadCount: Int32)? {
+        guard let context = codecContext else { return nil }
+        return Self.settings(of: context)
+    }
+
+    private static func settings(
+        of context: UnsafeMutablePointer<AVCodecContext>
+    ) -> (lowDelay: Bool, activeThreadType: Int32, threadCount: Int32) {
+        (context.pointee.flags & AV_CODEC_FLAG_LOW_DELAY != 0,
+         context.pointee.active_thread_type, context.pointee.thread_count)
+    }
+
+    /// What a live tuning left on the codec context, for the route description.
+    /// Empty for a film (no `LiveTuning` was given), which keeps a film's
+    /// description exactly as it always was — and takes no lock to say so.
+    ///
+    /// A string, not a read of the context. `routeDescription` is public through
+    /// the pipeline and a host calls it from its own thread, while the feed queue
+    /// frees the codec context in `close()` and when VideoToolbox fails and the
+    /// decoder reopens on the CPU: dereferencing the context from the host's
+    /// thread at that moment is a use after free, at exactly the moment a
+    /// fallback is the thing being looked at. So the suffix is made from the open
+    /// context once, on the feed queue, right after `avcodec_open2`
+    /// (`storeLiveDescription`), and this only copies it out under the lock. It
+    /// still says what the decoder is doing and not what it was asked to: it is
+    /// read back from the opened context, as before.
+    private var liveDescription: String {
+        guard live != nil else { return "" }
+        return descriptionLock.withLock { storedLiveDescription }
+    }
+
+    /// Feed queue only. Makes the live suffix from `context`, or empties it for
+    /// `nil` (no context: closed, or about to be freed). A film has no suffix
+    /// and no lock is taken for it.
+    private func storeLiveDescription(from context: UnsafeMutablePointer<AVCodecContext>?) {
+        guard live != nil else { return }
+        let suffix = context.map(Self.liveSuffix(of:)) ?? ""
+        descriptionLock.withLock { storedLiveDescription = suffix }
+    }
+
+    private static func liveSuffix(of context: UnsafeMutablePointer<AVCodecContext>) -> String {
+        let settings = Self.settings(of: context)
+        var parts: [String] = []
+        if settings.lowDelay { parts.append("low delay") }
+        if settings.activeThreadType & FF_THREAD_SLICE != 0 {
+            parts.append("\(settings.threadCount) slice threads")
+        }
+        return parts.isEmpty ? "" : " [\(parts.joined(separator: ", "))]"
+    }
+
+    /// Whether a live source's video decoder is opened with
+    /// `AV_CODEC_FLAG_LOW_DELAY`: only for H.264 and HEVC, and only when the
+    /// tuning asks for it. `nil` is a film, which never is.
+    ///
+    /// Not for every codec because the flag is not the same thing in every
+    /// decoder. libavcodec's MPEG-2 decoder takes it as "this stream has no
+    /// B-frames" and then hands out pictures in the order they were decoded, so
+    /// a stream that does have them — broadcast MPEG-2, the German SD channels
+    /// among it — would be shown out of order. That is from libavcodec's
+    /// source, not reproduced here (the repository has no MPEG-2 stream); what
+    /// the tests show is the picture order of an H.264 stream with B-frames. A
+    /// codec this does not name keeps its normal output delay, and the CPU slice
+    /// threads, which hold no frame back, are the tuning's whatever the codec.
+    static func wantsLowDelay(codecID: AVCodecID, live: LiveTuning?) -> Bool {
+        guard let live, live.lowDelayDecode else { return false }
+        return codecID == AV_CODEC_ID_H264 || codecID == AV_CODEC_ID_HEVC
     }
 
     // MARK: - Lifecycle
@@ -171,13 +261,17 @@ final class SoftwareVideoDecoder {
     ///     interlaced 25 fps stream comes out as 50 progressive frames). The
     ///     filter deinterlaces only frames actually flagged interlaced, so
     ///     mixed content passes its progressive stretches through untouched.
+    ///   - live: a live source's low-delay flag and CPU slice threads
+    ///     (`LiveTuning`); `nil` for a film.
     init(
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
         averageFrameRate: AVRational = AVRational(num: 0, den: 1),
         allowHardware: Bool = true,
-        deinterlace: Bool = false
+        deinterlace: Bool = false,
+        live: LiveTuning? = nil
     ) throws {
+        self.live = live
         self.codecID = codecpar.pointee.codec_id
         self.codecName = avcodec_get_name(codecID).map { String(cString: $0) } ?? "unknown"
         self.timeBase = timeBase
@@ -218,6 +312,8 @@ final class SoftwareVideoDecoder {
     }
 
     func close() {
+        // Before the context goes: the description never names a context that is gone.
+        storeLiveDescription(from: nil)
         av_frame_free(&frame)
         if codecContext != nil {
             avcodec_free_context(&codecContext)
@@ -264,8 +360,29 @@ final class SoftwareVideoDecoder {
         // thread there. (The CPU reopen in `recoverFromHardwareFailure` comes
         // back through here with `hardware == false` and gets 0 again.)
         context.pointee.thread_count = wantsHardware ? 1 : 0
+        if let live {
+            // A live start pays every frame of decoder delay in the black
+            // screen of the zap: no reorder delay (H.264 and HEVC only, see
+            // `wantsLowDelay`), and on the CPU slice threads, which hold no
+            // frame back (frame threads hold one per thread). The hardware
+            // route keeps its single thread — the CPU does no pixel work
+            // there — and the CPU reopen after a VideoToolbox failure comes
+            // back through here with `hardware == false`, so it gets the slice
+            // threads too.
+            if Self.wantsLowDelay(codecID: codecID, live: live) {
+                context.pointee.flags |= AV_CODEC_FLAG_LOW_DELAY
+            }
+            if live.cpuSliceThreads > 0, !wantsHardware {
+                context.pointee.thread_type = FF_THREAD_SLICE
+                context.pointee.thread_count = Int32(live.cpuSliceThreads)
+            }
+        }
 
         try FFmpegError.check(avcodec_open2(context, decoder, nil), "avcodec_open2(video decoder)")
+        // After the open, on this queue: the suffix is read off the context
+        // that libavcodec just configured (the active thread type is only
+        // known now) and kept as a string for the host's thread.
+        storeLiveDescription(from: context)
     }
 
     /// Find the decoder's VideoToolbox config, create the device, and install
@@ -570,6 +687,9 @@ final class SoftwareVideoDecoder {
     private func recoverFromHardwareFailure() throws -> Bool {
         guard route == .videoToolboxZeroCopy, !hardwareAbandoned else { return false }
         hardwareAbandoned = true
+        // The hardware context's description goes with it; the CPU one is made
+        // after the reopen below (and stays empty if that open fails).
+        storeLiveDescription(from: nil)
         if codecContext != nil {
             avcodec_free_context(&codecContext)
         }

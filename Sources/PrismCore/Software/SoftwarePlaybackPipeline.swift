@@ -55,6 +55,19 @@ import Libavutil
 /// track joins at the read position instead — a gap of the queue's look-ahead,
 /// which beats refusing the switch.
 ///
+/// ## Live sources
+///
+/// A pipeline built with a `LiveTuning` plays a channel instead of a film. It
+/// changes four things and nothing else: the open's analysis caps (for its own
+/// opens; the probe's come from `SourceProbe.openDetached(live:)`), the video
+/// decoder's low-delay flag and CPU slice threads, what happens to the packets
+/// a join cannot decode (video before the first keyframe is not fed to the
+/// decoder; invalid audio is dropped while the audio decoder has not yet
+/// produced a buffer — after that an error is an error), and how a probe's
+/// context is adopted: an input that cannot seek is read on from where the
+/// probe left it, neither rewound nor opened a second time. `live: nil` is the
+/// film path of every release before, byte for byte.
+///
 /// ## Not here yet
 ///
 /// Subtitle rendering belongs to the host: poll `activeSubtitleCues` for an
@@ -263,6 +276,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private let timeline: RenderTimeline
     private let pacing: Pacing
     private let allowHardwareDecode: Bool
+    /// The live source's tuning, `nil` for a film. Immutable for the life of the
+    /// pipeline: two pipelines in one process (a channel and a film) never share
+    /// a setting, which is the reason it is an instance value and not a global.
+    private let live: LiveTuning?
 
     /// Everything below — the demuxer, the decoders, the pending queues — is
     /// touched only on this serial queue, which is also the queue both renderers
@@ -317,6 +334,24 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private var audioDecoder: SoftwareAudioDecoder?
     private var videoStreamIndex: Int32 = -1
     private var audioStreamIndex: Int32 = -1
+
+    /// A live join is still in progress (`LiveTuning.skipUndecodableBeforeFirstKeyframe`).
+    /// Video: no packet has reached the decoder yet that it could start from —
+    /// every video packet up to the first one flagged as a keyframe is skipped.
+    /// Audio: the decoder has not produced its first buffer yet, so a packet it
+    /// rejects as invalid is dropped. Both only ever go from `true` to `false`
+    /// (set in `makeDecoders`, feed-queue confined); a film never has either.
+    private var joiningVideo = false
+    private var joiningAudio = false
+    /// The most invalid audio packets a join may drop. A join costs the packet or
+    /// two that begin mid-frame; an audio stream that goes on being rejected is
+    /// not joining, it is broken, and it must fail like a film's would instead
+    /// of playing silently.
+    private static let maxDroppedAudioPackets = 64
+    /// What the join did not feed to a decoder, under `stateLock` because a host
+    /// or a test reads it from another thread.
+    private var storedSkippedVideoPackets = 0
+    private var storedDroppedAudioPackets = 0
 
     private var pendingVideo: [CMSampleBuffer] = []
     /// Decoded bytes held in `pendingVideo`, kept alongside so the byte cap
@@ -390,7 +425,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
 
     /// The shipping configuration: a real display layer, audio renderer and
     /// synchronizer.
-    public convenience init(allowHardwareDecode: Bool = true, audioDelaySeconds: Double = 0) {
+    /// - Parameter live: a live source's tuning (`LiveTuning`), or `nil` for a
+    ///   film — the behaviour of every release before it existed.
+    public convenience init(
+        allowHardwareDecode: Bool = true, audioDelaySeconds: Double = 0, live: LiveTuning? = nil
+    ) {
         let video = DisplayLayerVideoSink()
         let audio = AudioRendererSink()
         self.init(
@@ -398,7 +437,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             audioSink: audio,
             timeline: SynchronizerTimeline(),
             allowHardwareDecode: allowHardwareDecode,
-            audioDelaySeconds: audioDelaySeconds
+            audioDelaySeconds: audioDelaySeconds,
+            live: live
         )
     }
 
@@ -414,11 +454,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         pacing: Pacing = Pacing(),
         allowHardwareDecode: Bool = true,
         audioDelaySeconds: Double = 0,
+        live: LiveTuning? = nil,
         demuxSeek: @escaping (UnsafeMutablePointer<AVFormatContext>, Int64) -> Int32 = { input, target in
             avformat_seek_file(input, -1, Int64.min, target, target, AVSEEK_FLAG_BACKWARD)
         }
     ) {
         self.demuxSeek = demuxSeek
+        self.live = live
         self.videoSink = videoSink
         self.audioSink = audioSink
         self.timeline = timeline
@@ -450,7 +492,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     ///   throws straight away, and shows the wrong picture for that long.
     ///   `nil` (or zero) starts at the head.
     public func load(url: URL, httpHeaders: [String: String] = [:], startAt: CMTime? = nil, coordinatedHTTP: Bool = false) throws {
-        try load(startAt: startAt) {
+        try load(startAt: startAt, audioStreamIndex: nil) {
             try openInput(url: url, httpHeaders: httpHeaders, coordinatedHTTP: coordinatedHTTP)
         }
     }
@@ -466,8 +508,18 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// A `ProbedSource` whose context was already taken (handed to a session
     /// that then declined, say) falls back to a fresh open of `probed.url`, so
     /// the call never fails for a reason the host cannot see.
-    public func load(probed: ProbedSource, startAt: CMTime? = nil) throws {
-        try load(startAt: startAt) {
+    ///
+    /// - Parameter audioStreamIndex: the audio track the host wants, as the
+    ///   source stream index (`AudioTrackInfo.streamIndex` out of
+    ///   `probed.info.audioTracks`). It beats libavformat's `av_find_best_stream`,
+    ///   whose answer varies with what a short analysis happened to see — a
+    ///   live multiplex lists its languages in the PMT order the host chose
+    ///   from. An index that is not an audio stream of this source is ignored
+    ///   and the best stream plays, as it always did; the caller is not told
+    ///   here, `selectedAudioStreamIndex` says what was chosen. `nil`: the best
+    ///   stream, as for every film.
+    public func load(probed: ProbedSource, startAt: CMTime? = nil, audioStreamIndex: Int? = nil) throws {
+        try load(startAt: startAt, audioStreamIndex: audioStreamIndex) {
             if let adopted = probed.consumeContext() {
                 try adoptInput(adopted, from: probed)
             } else {
@@ -477,13 +529,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
-    private func load(startAt: CMTime?, opening open: () throws -> Void) throws {
+    private func load(startAt: CMTime?, audioStreamIndex: Int?, opening open: () throws -> Void) throws {
         try feedQueue.sync {
             guard input == nil, !stopped else { throw Failure.alreadyLoaded }
             setState(.loading)
             do {
                 try open()
-                try makeDecoders()
+                try makeDecoders(audioStreamIndex: audioStreamIndex)
                 if let startAt, startAt.isValid, startAt > .zero, let input {
                     // Before priming, not after: the head keyframe would be
                     // decoded, shown, and thrown away by the seek. A source
@@ -897,6 +949,25 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    /// What a live join did not feed to a decoder, so far: video packets before
+    /// the first keyframe, and audio packets the decoder rejected as invalid
+    /// while the stream was being joined (`LiveTuning.skipUndecodableBeforeFirstKeyframe`).
+    /// Always `(0, 0)` for a film.
+    var skippedPackets: (video: Int, audio: Int) {
+        stateLock.withLock { (storedSkippedVideoPackets, storedDroppedAudioPackets) }
+    }
+
+    /// The analysis caps the loaded format context holds, read back from
+    /// libavformat: what an open's options *asked for* (`SourceOpenTuning`) and
+    /// what the context ended up with are two claims, and a test needs the second.
+    /// `nil` before a load. For tests.
+    var openCaps: (probeSizeBytes: Int64, analyzeDurationMicroseconds: Int64, fpsProbeSize: Int32)? {
+        feedQueue.sync {
+            guard let input else { return nil }
+            return (input.pointee.probesize, input.pointee.max_analyze_duration, input.pointee.fps_probe_size)
+        }
+    }
+
     /// Block until the feed queue has run everything already scheduled on it.
     /// Exists for tests, whose assertions would otherwise race the async
     /// transport calls; harmless in production and never called there.
@@ -918,7 +989,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// analysis runs under the shared read caps (`SourceOpenTuning`) — over a
     /// network this open IS the wait the user sees.
     private func openInput(url: URL, httpHeaders: [String: String], coordinatedHTTP: Bool = false) throws {
-        var openOptions = SourceOpenTuning.makeOptions(httpHeaders: httpHeaders)
+        var openOptions = SourceOpenTuning.makeOptions(httpHeaders: httpHeaders, live: live)
         defer { av_dict_free(&openOptions) }
 
         // The guard has to exist before the open — the blocking reads check
@@ -966,6 +1037,29 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         // but a context that travelled through other hands may not have been.
         if let pb = context.pointee.pb, pb.pointee.error < 0 {
             pb.pointee.error = 0
+        }
+        // A LIVE input that cannot seek is adopted where the probe left it: it has
+        // no head to go back to (its head is wherever the join happened), and
+        // `avformat_find_stream_info` left the packets it read buffered in this
+        // context, so the read simply goes on from them. The rewind is not even
+        // tried: `av_seek_frame` flushes those buffered packets first, and then
+        // either fails (a pipe) or goes back the only way an input that cannot
+        // seek can — FFmpeg's http asks the origin for the stream again, from its
+        // start. And the source is not opened a second time either (the fresh
+        // open below): for a channel either is a second subscription to the
+        // tuner, which the relay in front of it refuses. Only when the host says
+        // the source is live (`live`) AND the input reports it cannot seek: a
+        // film on a range-less server keeps the rewind and the fresh open below,
+        // since starting at the head of the film is the point.
+        //
+        // What is no longer buffered: the interlace check of a declared-interlaced
+        // H.264 video reads up to 120 packets out of this input before we get it
+        // (`SourceProbe.open`), so on such a channel the start can be up to one GOP
+        // later than with a rewind. Progressive and MPEG-2 channels are not
+        // affected.
+        if live != nil, let pb = context.pointee.pb, pb.pointee.seekable == 0 {
+            try describeInput(using: probed.info)
+            return
         }
         guard seekDemuxer(context, to: .zero) else {
             // A source that cannot rewind (a range-less HTTP server, a pipe)
@@ -1028,7 +1122,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         packet = allocated
     }
 
-    private func makeDecoders() throws {
+    private func makeDecoders(audioStreamIndex requestedAudioStream: Int?) throws {
         guard let input else { throw Failure.notLoaded }
 
         let video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
@@ -1050,7 +1144,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     timeBase: stream.pointee.time_base,
                     averageFrameRate: stream.pointee.avg_frame_rate,
                     allowHardware: allowHardwareDecode,
-                    deinterlace: declaredInterlaced
+                    deinterlace: declaredInterlaced,
+                    live: live
                 )
                 videoStreamIndex = video
                 timeline.attach(videoSink)
@@ -1064,7 +1159,15 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             }
         }
 
-        let audio = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, nil, 0)
+        var audio = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, nil, 0)
+        if let pick = requestedAudioStream, pick >= 0, pick < Int(input.pointee.nb_streams),
+           let picked = input.pointee.streams[pick],
+           picked.pointee.codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO {
+            // The host's choice beats "best stream", which varies with what the
+            // analysis happened to read. A pick that is not an audio stream of
+            // this source falls through to the best one, as before.
+            audio = Int32(pick)
+        }
         if audio >= 0, let stream = input.pointee.streams[Int(audio)] {
             do {
                 audioDecoder = try SoftwareAudioDecoder(
@@ -1082,6 +1185,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
 
         guard videoDecoder != nil || audioDecoder != nil else {
             throw Failure.noDecodableStream
+        }
+
+        // Only a live source is being joined; a film starts where it starts and
+        // every error is an error from the first packet on.
+        if live?.skipUndecodableBeforeFirstKeyframe == true {
+            joiningVideo = videoDecoder != nil
+            joiningAudio = audioDecoder != nil
         }
     }
 
@@ -1359,9 +1469,31 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
 
         switch Int32(packet.pointee.stream_index) {
         case videoStreamIndex:
+            if joiningVideo {
+                // A live join: the packets before the first keyframe reference
+                // pictures nobody has seen, so they do not go to the decoder at
+                // all. The flag is libavformat's (the random access indicator or
+                // a recovery point of the TS, or the parser's own verdict), and
+                // from the first flagged packet on `joiningVideo` is gone for good
+                // — what the decoder rejects after that is an error, as for a
+                // film. (A stream that never flags a keyframe shows no picture
+                // here; that is for the host's own no-picture limit to catch.)
+                guard (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0 else {
+                    stateLock.withLock { storedSkippedVideoPackets += 1 }
+                    return
+                }
+                joiningVideo = false
+            }
             try videoDecoder?.decode(packet, emit: acceptVideo)
         case audioStreamIndex:
-            try audioDecoder?.decode(packet, emit: acceptAudio)
+            if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {
+                // Dropped while joining. Past the cap this is not a join any more.
+                let dropped = stateLock.withLock { () -> Int in
+                    storedDroppedAudioPackets += 1
+                    return storedDroppedAudioPackets
+                }
+                if dropped >= Self.maxDroppedAudioPackets { joiningAudio = false }
+            }
         default:
             break   // a stream we didn't select (second audio track, subtitles)
         }
@@ -1399,6 +1531,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     }
 
     private func acceptAudio(_ sampleBuffer: CMSampleBuffer) throws {
+        // The audio decoder has locked on: what it rejects from here on is an
+        // error, not a join (`joiningAudio`).
+        joiningAudio = false
         // The switch's rewind lands on a keyframe before the clock's present;
         // the new track's audio from that gap must not reach the renderer
         // (late while playing, a stale burst on resume while paused).
