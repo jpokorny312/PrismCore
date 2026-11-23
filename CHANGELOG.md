@@ -89,10 +89,11 @@ source-compatible.)
     machine under one lock, asked by four threads (the feed queue, the caller of
     `play()` and `pause()`, the gate's timer, `stop()`); the lock order is the gate's,
     then the pipeline's `stateLock`.
-  - **The feed loop sleeps** 5 ms (`pumpBackoffMilliseconds`) when both queues are at
-    their caps - AVFoundation calls the renderers' request block again at once while a
-    renderer is ready, which was a busy loop of 90 to 100 % of a core in the probe - and
-    queues 14 pictures (`videoDepth`) for the display layer instead of a film's 6.
+  - **The feed loop sleeps** 5 ms (`pumpBackoffMilliseconds`) when it comes round with
+    nothing to read (neither queue wants more, or one has reached its hard cap) -
+    AVFoundation calls the renderers' request block again at once while a renderer is
+    ready, which was a busy loop of 90 to 100 % of a core in the probe - and queues 14
+    pictures (`videoDepth`) for the display layer instead of a film's 6.
   - **`onLiveEvent` and `LiveEvent`**: `firstStartablePacket`, `firstPictureDecoded`,
     `firstPictureEnqueued`, `clockStarted(by:)`, `audioLate(count:)` and
     `skippedPackets(video:audio:)` (`decoderFellBackToCPU` has its entry above), once per
@@ -100,7 +101,15 @@ source-compatible.)
     the caller of `play()`, or a global queue when the gate's timer starts the clock -
     and never while the pipeline holds one of its locks. `skippedPackets` is also
     reported when the audio decoder is given up on after 64 rejected packets, before the
-    error, with the audio count it gave up at.
+    error, with the audio count it gave up at. `onStateChange` is called on the feed queue
+    except for the two changes a live `play()` and `pause()` make, which are reported on
+    the caller's thread. A `stop()` on another thread can overtake the report of what a
+    live `play()` or the gate's timer did a moment before (the gate decides under its
+    lock, the event goes out after it): a `clockStarted`, or the `.playing` of a live
+    `play()` after the `.idle`, can still arrive after `stop()` has returned, while the
+    clock and `state` are right; a host that must not act on it drops it by a generation
+    of its own. `stop()` does not clear either closure: one that holds the host strongly
+    makes a cycle, so a host captures itself weakly.
   - **`pendingVideoBytes` and `decodedFootprint`**: the bytes of decoded video waiting
     for the display layer, and a lower bound of what the decoder side holds (on the CPU
     route the conversion pool's floor, if that is more), readable from any thread for a
