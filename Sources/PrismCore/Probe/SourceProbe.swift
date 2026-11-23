@@ -743,6 +743,10 @@ public enum SourceProbe {
     /// an FFmpeg read cannot be interrupted from outside except through the
     /// guard, which the budget already arms), and a cancelled caller gets
     /// `CancellationError` while the result is released.
+    /// - Parameter live: a live source's analysis caps (`probesize`,
+    ///   `analyzeduration`, `fpsprobesize`), taken from this value and from
+    ///   nowhere else; see `LiveTuning`. `nil`, every film, keeps the caps of
+    ///   `SourceOpenTuning` and sets no `fpsprobesize`.
     public static func openDetached(
         url: URL,
         httpHeaders: [String: String] = [:],
@@ -751,7 +755,8 @@ public enum SourceProbe {
         input: PrismCoreInputFactory? = nil,
         structure: SourceStructureExport = .none,
         hints: SourceOpenHints? = nil,
-        hdr10Plus: HDR10PlusScan = .off
+        hdr10Plus: HDR10PlusScan = .off,
+        live: LiveTuning? = nil
     ) async throws -> ProbedSource {
         try Task.checkCancellation()
         let outcome: Result<ProbedSource, any Error> = await withCheckedContinuation { continuation in
@@ -759,7 +764,8 @@ public enum SourceProbe {
                 continuation.resume(returning: Result {
                     try open(url: url, httpHeaders: httpHeaders, budget: budget,
                              coordinatedHTTP: coordinatedHTTP, input: input,
-                             structure: structure, hints: hints, hdr10Plus: hdr10Plus)
+                             structure: structure, hints: hints, hdr10Plus: hdr10Plus,
+                             live: live)
                 })
             }
             // Kept alive by its own closure until it exits; nothing to join.
@@ -798,6 +804,7 @@ public enum SourceProbe {
     /// - Parameter hdr10Plus: whether to read video packets looking for HDR10+
     ///   metadata. `.off` (the default) reads nothing and leaves
     ///   `SourceInfo.hdr10Plus` `nil`; see `HDR10PlusScan` for the cost.
+    /// - Parameter live: see `openDetached`.
     public static func open(
         url: URL,
         httpHeaders: [String: String] = [:],
@@ -806,7 +813,8 @@ public enum SourceProbe {
         input inputFactory: PrismCoreInputFactory? = nil,
         structure structureExport: SourceStructureExport = .none,
         hints: SourceOpenHints? = nil,
-        hdr10Plus hdr10PlusScan: HDR10PlusScan = .off
+        hdr10Plus hdr10PlusScan: HDR10PlusScan = .off,
+        live: LiveTuning? = nil
     ) throws -> ProbedSource {
         // The interrupt guard has to exist BEFORE the open — the blocking
         // reads check the URLContext's copy of the callback, taken at
@@ -841,7 +849,7 @@ public enum SourceProbe {
         // a server source would 401 here and get mis-routed as unplayable —
         // and the same read caps, because over a network this open IS the
         // wait the user sees (see `SourceOpenTuning`).
-        var openOptions = SourceOpenTuning.makeOptions(httpHeaders: httpHeaders)
+        var openOptions = SourceOpenTuning.makeOptions(httpHeaders: httpHeaders, live: live)
         defer { av_dict_free(&openOptions) }
 
         let sourceSpec = url.isFileURL ? url.path : url.absoluteString
@@ -907,6 +915,15 @@ public enum SourceProbe {
         // it leaves behind is the adopting producer's to fix (it seeks to its
         // own start anyway), and the verdict is worth far more than the rewind
         // costs.
+        //
+        // A live source cannot be rewound, though: the pipeline adopts its
+        // context where this leaves it (`SoftwarePlaybackPipeline.adoptInput`,
+        // `LiveTuning`). For a declared-interlaced H.264 video (1080i, say) the
+        // check reads up to 120 packets of ANY stream from the input to decode
+        // 12 pictures (`decodedFramesLookInterlaced`), and those packets are
+        // consumed, not given back — so on a live source the start can come up
+        // to one GOP later than it would with a rewind. A progressive or MPEG-2
+        // channel does not pay this, and neither does a film (it is rewound).
         var info = describe(input: input, verifyingInterlace: true)
         let describedAt = clock.now
 

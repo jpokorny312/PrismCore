@@ -168,10 +168,24 @@ final class SoftwareAudioDecoder {
     // MARK: - Decoding
 
     /// Feed one packet, or `nil` to drain at EOF.
-    func decode(_ packet: UnsafeMutablePointer<AVPacket>?, emit: Emit) throws {
-        guard let context = codecContext else { return }
+    ///
+    /// - Parameter tolerateUndecodable: drop a packet the decoder rejects as
+    ///   invalid data instead of throwing, and say so by returning `true`.
+    ///   Only for a stream that is being **joined** (`LiveTuning`): a live
+    ///   channel is entered wherever it is, and the first PES can begin in the
+    ///   middle of a frame ("Header missing", "Packet corrupt"). It covers
+    ///   exactly one failure, `AVERROR_INVALIDDATA` out of `avcodec_send_packet`;
+    ///   every other error, and every error when this is `false` (a film, and a
+    ///   stream that has already decoded), still throws.
+    /// - Returns: whether the packet was dropped under that tolerance.
+    @discardableResult
+    func decode(
+        _ packet: UnsafeMutablePointer<AVPacket>?, emit: Emit, tolerateUndecodable: Bool = false
+    ) throws -> Bool {
+        guard let context = codecContext else { return false }
         let sendResult = avcodec_send_packet(context, packet)
         if sendResult < 0, sendResult != swift_AVERROR(EAGAIN), sendResult != swift_AVERROR_EOF() {
+            if tolerateUndecodable, sendResult == swift_AVERROR_INVALIDDATA() { return true }
             throw FFmpegError(code: sendResult, operation: "avcodec_send_packet(audio)")
         }
         try drain(emit: emit)
@@ -182,6 +196,7 @@ final class SoftwareAudioDecoder {
             )
             try drain(emit: emit)
         }
+        return false
     }
 
     /// Seek/stop: drop decoder state *and* the clock anchor, so the next buffer

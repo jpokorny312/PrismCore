@@ -99,6 +99,9 @@ final class SoftwareVideoDecoder {
     /// synchronizer's stall detection reads better with a real one.
     private let nominalFrameDuration: CMTime
     private let allowHardware: Bool
+    /// A live source's decoder settings (`LiveTuning`); `nil` is a film, whose
+    /// codec context is configured exactly as it always was.
+    private let live: LiveTuning?
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var hardwareDeviceContext: UnsafeMutablePointer<AVBufferRef>?
@@ -150,10 +153,35 @@ final class SoftwareVideoDecoder {
             : ""
         switch route {
         case .videoToolboxZeroCopy:
-            return "\(codecName) → videotoolbox (zero-copy)\(deinterlacer)"
+            return "\(codecName) → videotoolbox (zero-copy)\(deinterlacer)\(liveDescription)"
         case .softwareCopy:
-            return "\(codecName) → libavcodec (CPU, one conversion copy per frame)\(deinterlacer)"
+            return "\(codecName) → libavcodec (CPU, one conversion copy per frame)\(deinterlacer)\(liveDescription)"
         }
+    }
+
+    /// What the open codec context is set to, read back **from the context** —
+    /// not from the configuration — so it says what the decoder is doing and
+    /// not what it was asked to: whether it decodes without reorder delay, and
+    /// the threading that is actually active (`activeThreadType` is
+    /// `FF_THREAD_FRAME` or `FF_THREAD_SLICE`, or 0 for a single thread).
+    /// `nil` before the context is open and after `close()`.
+    var contextSettings: (lowDelay: Bool, activeThreadType: Int32, threadCount: Int32)? {
+        guard let context = codecContext else { return nil }
+        return (context.pointee.flags & AV_CODEC_FLAG_LOW_DELAY != 0,
+                context.pointee.active_thread_type, context.pointee.thread_count)
+    }
+
+    /// What a live tuning left on the codec context, for the route description.
+    /// Empty for a film (no `LiveTuning` was given), which keeps a film's
+    /// description exactly as it always was.
+    private var liveDescription: String {
+        guard live != nil, let settings = contextSettings else { return "" }
+        var parts: [String] = []
+        if settings.lowDelay { parts.append("low delay") }
+        if settings.activeThreadType & FF_THREAD_SLICE != 0 {
+            parts.append("\(settings.threadCount) slice threads")
+        }
+        return parts.isEmpty ? "" : " [\(parts.joined(separator: ", "))]"
     }
 
     // MARK: - Lifecycle
@@ -171,13 +199,17 @@ final class SoftwareVideoDecoder {
     ///     interlaced 25 fps stream comes out as 50 progressive frames). The
     ///     filter deinterlaces only frames actually flagged interlaced, so
     ///     mixed content passes its progressive stretches through untouched.
+    ///   - live: a live source's low-delay flag and CPU slice threads
+    ///     (`LiveTuning`); `nil` for a film.
     init(
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
         averageFrameRate: AVRational = AVRational(num: 0, den: 1),
         allowHardware: Bool = true,
-        deinterlace: Bool = false
+        deinterlace: Bool = false,
+        live: LiveTuning? = nil
     ) throws {
+        self.live = live
         self.codecID = codecpar.pointee.codec_id
         self.codecName = avcodec_get_name(codecID).map { String(cString: $0) } ?? "unknown"
         self.timeBase = timeBase
@@ -264,6 +296,20 @@ final class SoftwareVideoDecoder {
         // thread there. (The CPU reopen in `recoverFromHardwareFailure` comes
         // back through here with `hardware == false` and gets 0 again.)
         context.pointee.thread_count = wantsHardware ? 1 : 0
+        if let live {
+            // A live start pays every frame of decoder delay in the black
+            // screen of the zap: no reorder delay, and on the CPU slice
+            // threads, which hold no frame back (frame threads hold one per
+            // thread). The hardware route keeps its single thread — the CPU
+            // does no pixel work there — and the CPU reopen after a
+            // VideoToolbox failure comes back through here with
+            // `hardware == false`, so it gets the slice threads too.
+            if live.lowDelayDecode { context.pointee.flags |= AV_CODEC_FLAG_LOW_DELAY }
+            if live.cpuSliceThreads > 0, !wantsHardware {
+                context.pointee.thread_type = FF_THREAD_SLICE
+                context.pointee.thread_count = Int32(live.cpuSliceThreads)
+            }
+        }
 
         try FFmpegError.check(avcodec_open2(context, decoder, nil), "avcodec_open2(video decoder)")
     }

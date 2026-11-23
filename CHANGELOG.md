@@ -10,6 +10,67 @@ source-compatible.)
 
 ### Added
 
+- **A software path that can join a live source: `LiveTuning`,
+  `SourceProbe.openDetached(…, live:)`, `SoftwarePlaybackPipeline(…, live:)` and
+  `load(probed:audioStreamIndex:)` (part 1 of 2: the input and the audio pick).**
+  Additive: with `live` left at `nil` - which is every call that exists - nothing
+  changed. The options of the open are the dictionary they were, entry for entry
+  and in the same order, with no `fpsprobesize`, and a film loads the way it did
+  (both pinned by `testAFilmLoadIsUnchangedWithoutLiveTuning`).
+
+  - **`LiveTuning`** (`Sendable`, `Equatable`) is one measured combination, not a
+    menu: 512 KiB of probe, 0.5 s of analysis and a frame-rate estimate over 3
+    frames (a film keeps 4 MB, 2 s and FFmpeg's own 20), low-delay decode, two
+    *slice* threads on the CPU video decoder (frame threads hold a frame per
+    thread before the first one comes out; the hardware route is not touched),
+    and joining where the stream is (below). `nil` means "not live"; it is not
+    "the default live tuning".
+  - **A live input that cannot seek is adopted as it is.** `probesize`,
+    `analyzeduration` and `fpsprobesize` come from the `LiveTuning` and from
+    nowhere else, and when the opened input reports `seekable == 0` the pipeline
+    neither rewinds it nor opens it a second time. For a plain HTTP 200 (a relay
+    in front of a tuner) a rewind is not free: it flushes the packets the probe
+    had buffered, and beyond libavformat's seek-back window it makes the HTTP
+    layer ask the origin again from byte 0 - for a channel a second tuner
+    subscription. A film, and a live source that *can* seek, are rewound as
+    before.
+  - **`load(probed:audioStreamIndex:)`: the host's audio pick wins over
+    `av_find_best_stream`.** An index that is not an audio stream of the source
+    keeps the best-stream choice, as `nil` does.
+  - **A join in the middle of a group of pictures is no error while joining.**
+    Until the first video keyframe the video packets do not reach the decoder
+    (they are counted, for the tests, not for the host); an audio
+    packet the decoder rejects as invalid data (a PES the join cut) is dropped
+    until the audio decoder has produced its first buffer, and for at most 64
+    packets. After that an error is an error, as for a film: the same stream,
+    with a picture damaged after the keyframe, still fails the pipeline.
+  - The route description of a live pipeline names what was applied
+    (`… [low delay, 2 slice threads]`), read back from the codec context rather
+    than from what was asked for; a film's description is the string it was.
+
+  Why: a channel is entered wherever it happens to be. The film path analyses
+  for seconds before it shows anything and then rewinds to the head, and the first
+  video packets of a mid-GOP join reference pictures nobody has - in the probe
+  they reached the decoder, VideoToolbox aborted on some starts (3 of 6 on a
+  720p50 channel in the spike, 1 of 11 at device run 1202) and the software
+  decoder rejected them as invalid. That those packets *cause* the VideoToolbox
+  aborts is a working assumption, not a proven fact;
+  `skipUndecodableBeforeFirstKeyframe` is the switch a device run compares with.
+
+  *What is not shown.* The tests make their live input from an HTTP relay
+  (`ScriptedHTTPServer`, a plain 200 without `Accept-Ranges`; the test states
+  `seekable == 0` before it relies on it) because a `PrismCoreInput` cannot be
+  non-seekable: one without a length is refused, one with a length is seekable.
+  Nothing here ran on a device or against a real tuner, and the start times the
+  defaults come from were measured by the probe, not by this code. A stream that
+  never flags a keyframe shows no picture - the skipping has no bound of its own,
+  the host's no-picture limit is the end of it. A declared-interlaced H.264
+  video (1080i) is checked by decoding up to 12 pictures from the input, which
+  consumes up to 120 packets that a live source does not give back: its start
+  can come up to one GOP later than a progressive or MPEG-2 channel's
+  (documented at the check, not measured). Part 2, the output side of a live
+  source, is not in this entry.
+
 - **`PrismCoreSession.audioRenditions`: which audio rendition of the served
   master carries which source stream.** One `AudioRenditionInfo` per base
   rendition - `streamIndex` (`AudioTrackInfo.streamIndex`: the container's own
