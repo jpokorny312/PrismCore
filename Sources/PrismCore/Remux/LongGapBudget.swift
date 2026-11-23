@@ -18,9 +18,9 @@ import os
 /// them and count the reads, with no global state to reset.
 struct LongGapBudget {
 
-    /// One segment may take at most this share of the memory the process may still allocate. The snapshot is taken when
-    /// the film is planned, before the player, its decoders and the other segments have taken theirs, so the share is
-    /// deliberately well under half. A named constant: it is retuned here and nowhere else.
+    /// One segment may take at most this share of the memory the process may still allocate - a share and not all of it,
+    /// because the snapshot is taken when the film is planned, before the player, its decoders and the other segments
+    /// have taken theirs. A named constant: it is retuned here and nowhere else.
     static let maxShareOfAvailableMemory = 0.25
 
     /// The source's average bytes per second, or `nil` when neither its size nor its bit rate is known
@@ -62,10 +62,10 @@ struct LongGapBudget {
     }
 
     /// The source's average bytes per second: its size over its duration, else the container's bit rate over eight.
-    /// The size is a measurement the transport made (HTTP, file or host input alike), the bit rate a demuxer's claim
-    /// (an MKV often has none, an MP4's is the sum of what its tracks declare), so the claim only stands in when there is
-    /// no size. A negative `sourceBytes` is `avio_size`'s error; none of the two known gives `nil`, and `allows` then
-    /// refuses: a guess would grant the one thing this exists to refuse.
+    /// The size is what the transport answered (HTTP, file or host input alike). The bit rate is libavformat's own figure
+    /// - on the repo's fixtures it is derived from that same size and duration - so it adds nothing where the size is
+    /// known and only stands in where it is not (a host input with no length). A negative `sourceBytes` is `avio_size`'s
+    /// error. With neither, `nil`, and `allows` then refuses: a guess would grant the one thing this exists to refuse.
     static func estimateBytesPerSecond(sourceBytes: Int64, durationSeconds: Double, bitRate: Int64) -> Double? {
         if sourceBytes > 0, durationSeconds.isFinite, durationSeconds > 0 {
             return Double(sourceBytes) / durationSeconds
@@ -73,9 +73,10 @@ struct LongGapBudget {
         return bitRate > 0 ? Double(bitRate) / 8 : nil
     }
 
-    /// Whether a segment of `segmentSeconds` (the longest gap over the cap; the cut can run up to one target longer, which
-    /// the share and the average bit rate absorb) may be held in memory. `true` with no figure for the memory; `false`,
-    /// and a notice, when its estimated size is over the budget or cannot be estimated at all.
+    /// Whether a segment of `segmentSeconds` may be held in memory. The caller passes the longest gap over the cap; the
+    /// cut itself can run up to one target longer (137.5 s for the real file's 134 s gap), a few per cent that this
+    /// estimate, an average, does not try to resolve. `true` with no figure for the memory; `false`, and a notice, when
+    /// the estimated size is over the budget or cannot be estimated at all.
     func allows(segmentSeconds: Double) -> Bool {
         guard let available = availableBytes() else { return true }
         let budget = Self.budgetBytes(availableBytes: available)
