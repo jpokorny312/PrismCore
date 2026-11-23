@@ -55,7 +55,16 @@ source-compatible.)
     with a picture damaged after the keyframe, still fails the pipeline.
   - The route description of a live pipeline names what was applied
     (`… [low delay, 2 slice threads]`), read back from the codec context rather
-    than from what was asked for; a film's description is the string it was.
+    than from what was asked for - once, on the feed queue, right after
+    `avcodec_open2`, and kept as a string under a lock. A host asks for it from
+    its own thread while the feed queue frees the context at `close()` and at the
+    CPU reopen after a VideoToolbox failure, so the description never reads the
+    context itself; it is emptied with the context and made anew by the reopen.
+    That nothing reads the context from another thread is not something a
+    behaviour test can show: a source scan pins that the two properties behind
+    the description do not mention it
+    (`testTheLiveRouteDescriptionDoesNotReadTheCodecContextOffTheFeedQueue`).
+    A film's description is the string it was, and takes no lock.
 
   Why: a channel is entered wherever it happens to be. The film path analyses
   for seconds before it shows anything and then rewinds to the head, and the first

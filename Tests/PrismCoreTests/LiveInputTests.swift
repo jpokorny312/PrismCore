@@ -139,6 +139,21 @@ struct LiveInputTests {
         )
     }
 
+    /// A video decoder on the h264 fixture's stream, made the way the pipeline makes one. (The decoder copies the
+    /// codec parameters it is given, so the probe they were read from need not outlive the call.)
+    private func videoDecoder(live: LiveTuning?, hardware: Bool = false) throws -> SoftwareVideoDecoder {
+        let probed = try SourceProbe.open(url: fixture("h264_aac.mkv"))
+        return try withExtendedLifetime(probed) {
+            let context = try #require(probed.peekContextForTesting())
+            let index = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+            let stream = try #require(context.pointee.streams[Int(index)])
+            return try SoftwareVideoDecoder(
+                codecpar: stream.pointee.codecpar, timeBase: stream.pointee.time_base,
+                averageFrameRate: stream.pointee.avg_frame_rate, allowHardware: hardware, live: live
+            )
+        }
+    }
+
     /// A CPU video decoder on parameters that do no more than name a codec and a size: what `avcodec_open2` needs of
     /// a decoder that finds its headers in the stream, which is each codec this is used with. It is how a codec the
     /// repository has no stream of (MPEG-2) gets a real, open codec context.
@@ -157,6 +172,31 @@ struct LiveInputTests {
 
     private func codecName(_ id: AVCodecID) -> String {
         avcodec_get_name(id).map { String(cString: $0) } ?? "unknown"
+    }
+
+    /// The text between the braces of the computed property `var <name>: String { … }` in Swift source, `//`
+    /// comments left out: found by counting braces, which is all it knows of Swift (the two bodies it is pointed at
+    /// have no brace inside a string literal). `nil` when the source has no such property.
+    private func bodyOfComputedProperty(_ name: String, in source: String) -> String? {
+        let code = source.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line in line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? String(line) }
+            .joined(separator: "\n")
+        guard let declaration = code.range(of: "var \(name): String {") else { return nil }
+        var depth = 1
+        var index = declaration.upperBound
+        while index < code.endIndex {
+            if code[index] == "{" { depth += 1 }
+            if code[index] == "}" { depth -= 1 }
+            if depth == 0 { return String(code[declaration.upperBound..<index]) }
+            index = code.index(after: index)
+        }
+        return nil
+    }
+
+    /// What in a property body reaches the codec context: the context itself, the `contextSettings` seam that
+    /// dereferences it, or a `pointee` of anything.
+    private func codecContextReads(in body: String) -> [String] {
+        ["codecContext", "contextSettings", ".pointee"].filter { body.contains($0) }
     }
 
     // MARK: - The options
@@ -776,6 +816,88 @@ struct LiveInputTests {
         #expect(mpeg2Settings.threadCount == 2)
         #expect(h264.routeDescription == "h264 → libavcodec (CPU, one conversion copy per frame) [low delay, 2 slice threads]")
         #expect(mpeg2.routeDescription == "mpeg2video → libavcodec (CPU, one conversion copy per frame) [2 slice threads]")
+    }
+
+    @Test("The live suffix of the route description is a string made after the open and kept under a lock; its source never reads the codec context")
+    func testTheLiveRouteDescriptionDoesNotReadTheCodecContextOffTheFeedQueue() throws {
+        let filmLine = "h264 → libavcodec (CPU, one conversion copy per frame)"
+        let liveLine = filmLine + " [low delay, 2 slice threads]"
+
+        // A film is the control for everything below: no suffix at any point of its life.
+        let film = try videoDecoder(live: nil)
+        defer { film.close() }
+        #expect(film.routeDescription == filmLine)
+        film.close()
+        #expect(film.routeDescription == filmLine)
+
+        // Live: the suffix stands once the context is open. The precondition first: the open context holds the
+        // configuration the suffix names, so an empty suffix would be a finding and not a coincidence.
+        let live = try videoDecoder(live: LiveTuning())
+        defer { live.close() }
+        let settings = try #require(live.contextSettings)
+        #expect(settings.lowDelay)
+        #expect(settings.activeThreadType == FF_THREAD_SLICE)
+        #expect(settings.threadCount == 2)
+        #expect(live.routeDescription == liveLine)
+        // …and it goes with the context: closed, there is no context (the seam says so) and no suffix.
+        live.close()
+        #expect(live.contextSettings == nil)
+        #expect(live.routeDescription == filmLine)
+
+        // The reopen on the CPU after a VideoToolbox failure (where this machine has VideoToolbox to fail): the
+        // hardware context's suffix is replaced by the CPU context's — made anew by the reopen, not left over.
+        let hardware = try videoDecoder(live: LiveTuning(), hardware: true)
+        defer { hardware.close() }
+        if hardware.route == .videoToolboxZeroCopy {
+            #expect(hardware.routeDescription == "h264 → videotoolbox (zero-copy) [low delay]")
+            var broken = av_packet_alloc()
+            defer { av_packet_free(&broken) }
+            try FFmpegError.check(av_new_packet(broken, 64), "av_new_packet")
+            memset(broken!.pointee.data, 0xFF, 64)
+            try hardware.decode(broken, emit: { _ in })
+            #expect(hardware.route == .softwareCopy, "the broken packet did not fail the hardware decode: the reopen was not reached")
+            #expect(hardware.routeDescription == liveLine)
+        }
+
+        // What no behaviour test can show: that no other thread reads the context. The source is scanned for it —
+        // neither property behind `routeDescription` may mention the context, the seam that dereferences it, or a
+        // pointee. (What the scan cannot see: a read through a new helper that one of the two calls. It exists
+        // because the first version of this code read the context through the seam, from the host's thread, and
+        // a regression of that shape is what it is for.)
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(
+            contentsOf: root.appendingPathComponent("Sources/PrismCore/Software/SoftwareVideoDecoder.swift"), encoding: .utf8
+        )
+        let routeBody = try #require(bodyOfComputedProperty("routeDescription", in: source), "the scan did not find routeDescription: it is looking at the wrong thing")
+        let liveBody = try #require(bodyOfComputedProperty("liveDescription", in: source), "the scan did not find liveDescription: it is looking at the wrong thing")
+        #expect(routeBody.contains("liveDescription") && liveBody.contains("storedLiveDescription"),
+                "the scan found two bodies that are not the ones that build the description")
+        #expect(codecContextReads(in: routeBody).isEmpty, "routeDescription reads the codec context: \(codecContextReads(in: routeBody))")
+        #expect(codecContextReads(in: liveBody).isEmpty, "liveDescription reads the codec context: \(codecContextReads(in: liveBody))")
+
+        // The control: the same scan finds each way of reading it — the shape `liveDescription` had before
+        // (through the seam), and the direct read — and is not fooled by a comment that names them.
+        let throughTheSeam = """
+            private var liveDescription: String {
+                guard live != nil, let settings = contextSettings else { return "" }
+                return settings.lowDelay ? " [low delay]" : ""
+            }
+            """
+        let direct = """
+            var routeDescription: String {
+                guard let context = codecContext else { return "" }
+                return context.pointee.flags & AV_CODEC_FLAG_LOW_DELAY != 0 ? "low delay" : ""
+            }
+            """
+        let onlyInAComment = """
+            var routeDescription: String {
+                // never codecContext.pointee, nor contextSettings, from here
+                return liveDescription
+            }
+            """
+        #expect(codecContextReads(in: try #require(bodyOfComputedProperty("liveDescription", in: throughTheSeam))) == ["contextSettings"])
+        #expect(codecContextReads(in: try #require(bodyOfComputedProperty("routeDescription", in: direct))) == ["codecContext", ".pointee"])
+        #expect(codecContextReads(in: try #require(bodyOfComputedProperty("routeDescription", in: onlyInAComment))).isEmpty)
     }
 
     // MARK: - The whole join
