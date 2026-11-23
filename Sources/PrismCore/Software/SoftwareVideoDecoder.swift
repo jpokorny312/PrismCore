@@ -41,7 +41,10 @@ import Libavutil
 ///
 /// Timestamps are the stream's own, rescaled to `CMTime` on the stream time
 /// base: the pipeline's synchronizer is the master clock and both renderers
-/// must be on one timeline, so a zero-based video axis is not an option.
+/// must be on one timeline, so a zero-based video axis is not an option. A
+/// frame that went through the deinterlacer is the one exception to "on the
+/// stream time base", and only in the unit: it is read in the time base the
+/// filter stamped it in (`filteredTimeBase`), which lands on the same axis.
 final class SoftwareVideoDecoder {
 
     enum Failure: Error, CustomStringConvertible {
@@ -94,6 +97,11 @@ final class SoftwareVideoDecoder {
     private let codecID: AVCodecID
     private let codecName: String
     private let timeBase: AVRational
+    /// What the container says about the shape of a pixel
+    /// (`AVStream.sample_aspect_ratio`: Matroska's display size, MP4's `pasp`);
+    /// 0:1 when it says nothing. It outranks the bitstream's own statement
+    /// (`nonSquarePixelAspect`).
+    private let containerAspectRatio: AVRational
     /// Fallback frame duration for containers that don't stamp one (MPEG-2 in
     /// TS, most VC-1). The display layer tolerates an invalid duration, but the
     /// synchronizer's stall detection reads better with a real one.
@@ -102,6 +110,12 @@ final class SoftwareVideoDecoder {
     /// A live source's decoder settings (`LiveTuning`); `nil` is a film, whose
     /// codec context is configured exactly as it always was.
     private let live: LiveTuning?
+    /// Told, with libavcodec's error code, that the hardware decoder was given
+    /// up on and the stream goes on in software (`recoverFromHardwareFailure`).
+    /// A `let` set at the init and never changed, so that reading it from the
+    /// feed queue takes no lock and nothing can race it; `nil` for a decoder
+    /// whose owner has no use for the news (a film, or a test).
+    private let onHardwareFallback: (@Sendable (Int32) -> Void)?
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var hardwareDeviceContext: UnsafeMutablePointer<AVBufferRef>?
@@ -255,6 +269,10 @@ final class SoftwareVideoDecoder {
     ///     in it and `CMTime`s are produced on it.
     ///   - averageFrameRate: `AVStream.avg_frame_rate`, used only for the
     ///     fallback frame duration.
+    ///   - sampleAspectRatio: `AVStream.sample_aspect_ratio`, what the container
+    ///     says about the shape of a pixel (0:1 when it says nothing). It wins
+    ///     over what a frame says, the order `av_guess_sample_aspect_ratio` uses:
+    ///     a Matroska file re-stamped to 16:9 holds a stream that still says 1:1.
     ///   - allowHardware: false forces the CPU path (tests, and a host that
     ///     wants deterministic pixel output).
     ///   - deinterlace: run decoded frames through `bwdif` (field-rate, so an
@@ -263,18 +281,27 @@ final class SoftwareVideoDecoder {
     ///     mixed content passes its progressive stretches through untouched.
     ///   - live: a live source's low-delay flag and CPU slice threads
     ///     (`LiveTuning`); `nil` for a film.
+    ///   - onHardwareFallback: called once, with the error code of the call that
+    ///     failed, when a hardware decode fails and the decoder reopens on the
+    ///     CPU. It runs on the thread that feeds the decoder, **after** the CPU
+    ///     context is open and under no lock of the decoder's, and must not
+    ///     touch the decoder. `nil`: nobody is told.
     init(
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
         averageFrameRate: AVRational = AVRational(num: 0, den: 1),
+        sampleAspectRatio: AVRational = AVRational(num: 0, den: 1),
         allowHardware: Bool = true,
         deinterlace: Bool = false,
-        live: LiveTuning? = nil
+        live: LiveTuning? = nil,
+        onHardwareFallback: (@Sendable (Int32) -> Void)? = nil
     ) throws {
         self.live = live
+        self.onHardwareFallback = onHardwareFallback
         self.codecID = codecpar.pointee.codec_id
         self.codecName = avcodec_get_name(codecID).map { String(cString: $0) } ?? "unknown"
         self.timeBase = timeBase
+        self.containerAspectRatio = sampleAspectRatio
         self.wantsDeinterlace = deinterlace
         // Deinterlacing only forfeits hardware decode when the deinterlacer
         // itself is CPU-only. With the VideoToolbox filter available there is
@@ -449,7 +476,7 @@ final class SoftwareVideoDecoder {
         guard let context = codecContext else { return }
         let sendResult = avcodec_send_packet(context, packet)
         if sendResult < 0, sendResult != swift_AVERROR(EAGAIN), sendResult != swift_AVERROR_EOF() {
-            if try recoverFromHardwareFailure() { return }
+            if try recoverFromHardwareFailure(code: sendResult) { return }
             throw FFmpegError(code: sendResult, operation: "avcodec_send_packet(video)")
         }
         try drain(emit: emit)
@@ -485,7 +512,7 @@ final class SoftwareVideoDecoder {
         }
         if result == swift_AVERROR(EAGAIN) { return true }
         if result < 0 {
-            if try recoverFromHardwareFailure() { return false }
+            if try recoverFromHardwareFailure(code: result) { return false }
             throw FFmpegError(code: result, operation: "avcodec_receive_frame(video, EOF)")
         }
         defer { av_frame_unref(frame) }
@@ -530,7 +557,7 @@ final class SoftwareVideoDecoder {
             }
             if result == swift_AVERROR(EAGAIN) { return }
             if result < 0 {
-                if try recoverFromHardwareFailure() { return }
+                if try recoverFromHardwareFailure(code: result) { return }
                 throw FFmpegError(code: result, operation: "avcodec_receive_frame(video)")
             }
             defer { av_frame_unref(frame) }
@@ -546,7 +573,12 @@ final class SoftwareVideoDecoder {
     // MARK: - Deinterlacing
 
     /// `decoded frame → bwdif → 0…2 progressive frames → emit`.
-    private func filterAndEmit(_ decoded: UnsafeMutablePointer<AVFrame>, emit: Emit) throws {
+    ///
+    /// Internal, not private, so a test can hand it frames it made itself: the
+    /// time base and the aspect ratio of what comes out are claims about this
+    /// function, and a stream that changes its shape in the middle is not one
+    /// the committed fixtures are.
+    func filterAndEmit(_ decoded: UnsafeMutablePointer<AVFrame>, emit: Emit) throws {
         if filterGraph == nil {
             try buildFilterGraph(for: decoded)
         }
@@ -560,7 +592,9 @@ final class SoftwareVideoDecoder {
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
             try FFmpegError.check(result, "av_buffersink_get_frame(bwdif)")
             defer { av_frame_unref(filteredFrame) }
-            let sampleBuffer = try makeSampleBuffer(from: filteredFrame)
+            let sampleBuffer = try makeSampleBuffer(
+                from: filteredFrame, stampedIn: filteredTimeBase(of: filterSink)
+            )
             try emit(sampleBuffer)
         }
     }
@@ -574,9 +608,37 @@ final class SoftwareVideoDecoder {
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
             try FFmpegError.check(result, "av_buffersink_get_frame(bwdif drain)")
             defer { av_frame_unref(filteredFrame) }
-            let sampleBuffer = try makeSampleBuffer(from: filteredFrame)
+            let sampleBuffer = try makeSampleBuffer(
+                from: filteredFrame, stampedIn: filteredTimeBase(of: filterSink)
+            )
             try emit(sampleBuffer)
         }
+    }
+
+    /// The time base the filter graph stamped the frames it put out in — which is
+    /// **not** the one it was given them in.
+    ///
+    /// `bwdif` and `yadif` in field mode put out two frames for every one they
+    /// take, and to make room for the second they halve the time base of their
+    /// output and double the timestamps to match. Measured on this FFmpeg
+    /// (`bwdif`, `mode=send_field`): a 25 fps stream in a time base of 1/1000
+    /// comes out as timestamps 0, 40, 80… in a time base of 1/2000, with a
+    /// duration of 40 ticks — a field, 20 ms. A timestamp read in the *stream's*
+    /// time base is then twice as late as it is, so every deinterlaced frame is
+    /// shown at twice its time and the picture runs at half speed against the
+    /// sound. The filter does it to a progressive frame it passes through
+    /// untouched just the same (`deint=interlaced`), so a stream that is merely
+    /// *declared* interlaced, with progressive frames, is hit too.
+    ///
+    /// The graph says which base it used; this is that answer, with the stream's
+    /// own as the fallback for a graph that gives none. `makeSampleBuffer` reads
+    /// each frame in it and does not first convert it into the stream's: that
+    /// conversion rounds to whole ticks, and in a coarse base (1/25, the MXF and
+    /// AVI of an interlaced source) it puts the second field of a frame on the
+    /// time of the next frame's first.
+    private func filteredTimeBase(of sink: UnsafeMutablePointer<AVFilterContext>) -> AVRational {
+        let base = av_buffersink_get_time_base(sink)
+        return base.num > 0 && base.den > 0 ? base : timeBase
     }
 
     /// buffer → deinterlacer → buffersink, dimensioned from a real decoded
@@ -684,7 +746,15 @@ final class SoftwareVideoDecoder {
 
     /// If we were on the hardware route, abandon it and reopen in software.
     /// Returns true when the caller should treat the failing call as handled.
-    private func recoverFromHardwareFailure() throws -> Bool {
+    ///
+    /// - Parameter code: the error the failing libavcodec call returned. It is
+    ///   what the owner is told (`onHardwareFallback`) when the fallback happens,
+    ///   so that the cost of VideoToolbox giving up reaches a log with its reason;
+    ///   every call site passes the one it is looking at. A call that finds the
+    ///   decoder already on the CPU (or never on the hardware) is not a fallback
+    ///   and reports nothing. Internal, not private, for the test that calls the
+    ///   seam with a code of its own.
+    func recoverFromHardwareFailure(code: Int32) throws -> Bool {
         guard route == .videoToolboxZeroCopy, !hardwareAbandoned else { return false }
         hardwareAbandoned = true
         // The hardware context's description goes with it; the CPU one is made
@@ -702,13 +772,28 @@ final class SoftwareVideoDecoder {
         transfer = nil
         formatDescription = nil
         try openContext(hardware: false)
+        // Said once the CPU context is open - a fallback that failed to open
+        // throws instead, and nothing fell back to anything - and from here, on
+        // the queue that feeds the decoder, outside every lock of this class:
+        // the owner may read what the decoder says about its route.
+        onHardwareFallback?(code)
         return true
     }
 
     // MARK: - Frame → CMSampleBuffer
 
-    private func makeSampleBuffer(from frame: UnsafeMutablePointer<AVFrame>) throws -> CMSampleBuffer {
+    /// - Parameter frameTimeBase: the time base the frame's `pts` and `duration`
+    ///   are in. `nil` is the stream's own, which is what a frame straight from
+    ///   the decoder has; a frame out of the deinterlacer has its graph's
+    ///   (`filteredTimeBase`). Internal, not private, for the tests that make a
+    ///   frame by hand.
+    func makeSampleBuffer(
+        from frame: UnsafeMutablePointer<AVFrame>, stampedIn frameTimeBase: AVRational? = nil
+    ) throws -> CMSampleBuffer {
         let pixelBuffer = try pixelBuffer(for: frame)
+        // Before the format description is looked at: the description takes the
+        // aspect ratio from the buffer, and is rebuilt when it stops matching.
+        attachPixelAspectRatio(to: pixelBuffer, of: frame)
 
         if formatDescription == nil
             || !CMVideoFormatDescriptionMatchesImageBuffer(formatDescription!, imageBuffer: pixelBuffer) {
@@ -724,23 +809,17 @@ final class SoftwareVideoDecoder {
             formatDescription = description
         }
 
-        let rawPTS = frame.pointee.pts != swift_AV_NOPTS_VALUE()
-            ? frame.pointee.pts
-            : frame.pointee.best_effort_timestamp
+        let frameBase = frameTimeBase ?? timeBase
+        let hasPTS = frame.pointee.pts != swift_AV_NOPTS_VALUE()
+        let rawPTS = hasPTS ? frame.pointee.pts : frame.pointee.best_effort_timestamp
         let presentationTime: CMTime = rawPTS != swift_AV_NOPTS_VALUE()
-            // Time base straight into the CMTime: value = ticks × num,
-            // timescale = den, so the source's exact rational survives instead
-            // of going through a Double.
-            ? CMTime(
-                value: CMTimeValue(rawPTS * Int64(timeBase.num)),
-                timescale: CMTimeScale(timeBase.den)
-            )
+            // The frame's own timestamp is in the frame's time base; the
+            // decoder's guess (`best_effort_timestamp`) is in the stream's,
+            // which a filter does not touch.
+            ? Self.time(ofTicks: rawPTS, in: hasPTS ? frameBase : timeBase)
             : .invalid
         let duration: CMTime = frame.pointee.duration > 0
-            ? CMTime(
-                value: CMTimeValue(frame.pointee.duration * Int64(timeBase.num)),
-                timescale: CMTimeScale(timeBase.den)
-            )
+            ? Self.time(ofTicks: frame.pointee.duration, in: frameBase)
             : nominalFrameDuration
 
         var timing = CMSampleTimingInfo(
@@ -762,6 +841,74 @@ final class SoftwareVideoDecoder {
             throw Failure.sampleBufferCreationFailed(status)
         }
         return sampleBuffer
+    }
+
+    // MARK: - Pixel aspect ratio
+
+    /// Says how wide a pixel is, to whoever shows the picture. A decoded picture
+    /// is an array of pixels and nothing more; PAL's 720×576 is 4:3 or 16:9 only
+    /// because the stream says its pixels are 16:15 or 64:45 as wide as they are
+    /// tall, and a picture that does not carry that is shown at 5:4, whatever
+    /// the programme is — a 16:9 one squeezed in from the sides.
+    ///
+    /// Only a picture whose pixels are *not* square carries it. A square-pixel
+    /// source (nearly every film) gets nothing attached, which is what it was
+    /// shown with before this existed, and so does one whose shape nothing says.
+    /// A change inside the stream (a channel that switches between 4:3 and 16:9)
+    /// is followed picture by picture: the format description is made from the
+    /// buffer and `makeSampleBuffer` rebuilds it when it stops matching.
+    ///
+    /// The VideoToolbox route needs the same, and not only because the buffer is
+    /// not ours: VideoToolbox stamps its pictures with what the bitstream says,
+    /// which is 1:1 for a stream that leaves the shape to its container, so an
+    /// anamorphic Matroska must overwrite it. A square picture on that route is
+    /// left as VideoToolbox made it.
+    private func attachPixelAspectRatio(
+        to pixelBuffer: CVPixelBuffer, of frame: UnsafeMutablePointer<AVFrame>
+    ) {
+        guard let aspect = Self.nonSquarePixelAspect(
+            container: containerAspectRatio, frame: frame.pointee.sample_aspect_ratio
+        ) else { return }
+        let spacing: [String: Int] = [
+            kCVImageBufferPixelAspectRatioHorizontalSpacingKey as String: aspect.horizontal,
+            kCVImageBufferPixelAspectRatioVerticalSpacingKey as String: aspect.vertical,
+        ]
+        CVBufferSetAttachment(
+            pixelBuffer, kCVImageBufferPixelAspectRatioKey, spacing as CFDictionary, .shouldPropagate
+        )
+    }
+
+    /// The aspect ratio of a pixel (width : height, reduced) when it is not
+    /// square, or `nil` when it is square or nothing says.
+    ///
+    /// The container's word comes first and the frame's is the fallback, the order
+    /// `av_guess_sample_aspect_ratio` and `SourceProbe` use. Both sides are
+    /// needed: a Matroska or MP4 carries the shape in the container and its
+    /// H.264 usually says 1:1 or nothing, while a transport stream carries none
+    /// in the container and says it in every picture's sequence header — where it
+    /// changes with the programme. A container that says 1:1 has spoken: the frame
+    /// is not asked then. Unknown is a numerator or denominator that is not
+    /// positive (libavutil's 0:1).
+    static func nonSquarePixelAspect(
+        container: AVRational, frame: AVRational
+    ) -> (horizontal: Int, vertical: Int)? {
+        for candidate in [container, frame] where candidate.num > 0 && candidate.den > 0 {
+            var numerator = Int(candidate.num)
+            var denominator = Int(candidate.den)
+            var (a, b) = (numerator, denominator)
+            while b != 0 { (a, b) = (b, a % b) }
+            numerator /= a
+            denominator /= a
+            return numerator == denominator ? nil : (numerator, denominator)
+        }
+        return nil
+    }
+
+    /// `ticks` of `base` as a `CMTime`: the time base straight into the `CMTime`
+    /// (value = ticks × num, timescale = den), so the source's exact rational
+    /// survives instead of going through a Double.
+    private static func time(ofTicks ticks: Int64, in base: AVRational) -> CMTime {
+        CMTime(value: CMTimeValue(ticks * Int64(base.num)), timescale: CMTimeScale(base.den))
     }
 
     /// The zero-copy fork: a VideoToolbox frame already *is* a `CVPixelBuffer`.

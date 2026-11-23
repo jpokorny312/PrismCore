@@ -80,8 +80,10 @@ import Libavutil
 ///   they always did.
 /// - **The feed loop sleeps** (`LiveTuning.pumpBackoffMilliseconds`) when it has
 ///   nothing to read, and queues `LiveTuning.videoDepth` pictures, not 6.
-/// - **The moments of a start are reported** as `LiveEvent`s, and the memory the
-///   decoded pictures take is readable (`pendingVideoBytes`, `decodedFootprint`).
+/// - **The moments of a start are reported** as `LiveEvent`s - and the one thing
+///   that can happen after it, VideoToolbox failing and the video decoder going on
+///   in software (`LiveEvent.decoderFellBackToCPU`) - and the memory the decoded
+///   pictures take is readable (`pendingVideoBytes`, `decodedFootprint`).
 ///
 /// A `seek` is not a live operation (a live source cannot go back), but one does
 /// happen: a renderer's recovery re-feeds the renderers from where the reader is.
@@ -166,14 +168,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// start-time measurements. Set before `load`. Never called for a film.
     ///
     /// **Threads.** On whichever thread the event happens: the feed queue for
-    /// most; the caller's thread for what `play()` itself does (a live `play()`
-    /// starts the clock from there); and a global dispatch queue's thread when the
-    /// gate's timer is what starts it. So the closure may run on any thread,
-    /// concurrently with the host's own calls, and must be thread-safe and quick —
-    /// it is called in the middle of the feed loop. **It is never called while
-    /// the pipeline holds one of its locks** (`stateLock`, the gate's): it may
-    /// read `state`, `pendingVideoBytes` and the rest. It must not call `stop()`
-    /// or the synchronous `load` (it may be running on the feed queue).
+    /// most (the video decoder's fall back to the CPU too: it is reported from
+    /// inside the decode call); the caller's thread for what `play()` itself
+    /// does (a live `play()` starts the clock from there); and a global dispatch
+    /// queue's thread when the gate's timer is what starts it. So the closure may
+    /// run on any thread, concurrently with the host's own calls, and must be
+    /// thread-safe and quick — it is called in the middle of the feed loop. **It
+    /// is never called while the pipeline holds one of its locks** (`stateLock`,
+    /// the gate's): it may read `state`, `pendingVideoBytes` and the rest. It
+    /// must not call `stop()` or the synchronous `load` (it may be running on the
+    /// feed queue).
     public var onLiveEvent: (@Sendable (LiveEvent) -> Void)?
 
     public var state: State {
@@ -1224,6 +1228,19 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         feedQueue.sync { pendingVideo.count }
     }
 
+    /// Hand `packet` to the video decoder on the feed queue, the way the feed loop
+    /// does, and wait for it: a packet of the test's choosing, such as one a
+    /// hardware decoder refuses, so that what the decoder tells its owner on the
+    /// way (`LiveEvent.decoderFellBackToCPU`) can be seen coming out of the real
+    /// wiring. `false` when there is no video decoder. For tests.
+    func decodeVideoPacketForTesting(_ packet: UnsafeMutablePointer<AVPacket>) throws -> Bool {
+        try feedQueue.sync {
+            guard let videoDecoder else { return false }
+            try videoDecoder.decode(packet, emit: acceptVideo)
+            return true
+        }
+    }
+
     /// The live start gate, `nil` for a film. For tests.
     var startGateForTesting: LiveStartGate? { startGate }
 
@@ -1381,6 +1398,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         let video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
         if video >= 0, let stream = input.pointee.streams[Int(video)] {
             do {
+                // Live only: a film's decoder is told to say nothing, so a film
+                // has no closure and no event. Weak: the decoder is the
+                // pipeline's, and the closure must not make the pipeline its own
+                // owner.
+                var reportFallback: (@Sendable (Int32) -> Void)?
+                if live != nil {
+                    reportFallback = { [weak self] code in
+                        self?.emit(.decoderFellBackToCPU(code: code))
+                    }
+                }
                 // Declared interlaced → run the deinterlacer. Routing only
                 // sends *verified* interlaced sources here, so this mostly
                 // agrees with the probe; when a host loads the pipeline
@@ -1396,9 +1423,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     codecpar: stream.pointee.codecpar,
                     timeBase: stream.pointee.time_base,
                     averageFrameRate: stream.pointee.avg_frame_rate,
+                    sampleAspectRatio: stream.pointee.sample_aspect_ratio,
                     allowHardware: allowHardwareDecode,
                     deinterlace: declaredInterlaced,
-                    live: live
+                    live: live,
+                    onHardwareFallback: reportFallback
                 )
                 videoStreamIndex = video
                 timeline.attach(videoSink)

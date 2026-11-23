@@ -35,6 +35,10 @@ public enum GateOpener: Sendable, Equatable {
 /// Two of the numbers have a case in which they are **never reported**, and the
 /// absence is all the host has to go on there: see `skippedPackets` and
 /// `audioLate`.
+///
+/// The last kind, `decoderFellBackToCPU`, is not part of that order: it comes
+/// when a hardware decode fails, which can be at any time after the first
+/// picture, and at most once per start.
 public enum LiveEvent: Sendable, Equatable {
     /// The first video packet the demuxer handed on that a decoder can start
     /// from: one libavformat flags as a keyframe (an IDR, or an I picture with
@@ -81,4 +85,20 @@ public enum LiveEvent: Sendable, Equatable {
     /// clock has started is how a host sees it; the numbers are not made up in
     /// the meantime, because they would not be final.
     case skippedPackets(video: Int, audio: Int)
+    /// The video decoder gave up on VideoToolbox and went on in software: a
+    /// hardware decode failed and the decoder reopened on the CPU, which a
+    /// channel pays for in every picture that follows. `code` is the error the
+    /// failing libavcodec call returned, as libavcodec spells it (a negative
+    /// `AVERROR`), for the host's log; it says nothing the host can act on in
+    /// words.
+    ///
+    /// At most once per start: the decoder does not try the hardware again for
+    /// the stream it has given up on. **Not reported when there was no hardware
+    /// decode to give up** — a source that never decoded on VideoToolbox (the
+    /// codec has none, the machine has none, `allowHardwareDecode` was off, or
+    /// deinterlacing took the CPU filter) goes on as it was and says nothing —
+    /// and not when the reopen on the CPU itself fails: that is an error, not a
+    /// fallback. It is reported after the CPU decoder is open, from the feed
+    /// queue, and not tied to the order of the events above.
+    case decoderFellBackToCPU(code: Int32)
 }

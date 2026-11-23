@@ -10,6 +10,49 @@ source-compatible.)
 
 ### Added
 
+- **The host is told when VideoToolbox is given up on: `LiveEvent.decoderFellBackToCPU(code:)`.**
+  When a hardware decode fails, `SoftwareVideoDecoder` reopens on the CPU and goes
+  on - and said nothing, so a channel that went from the hardware to the CPU could
+  only be noticed by reading `routeDescription` at the right moment.
+  `recoverFromHardwareFailure` now takes the error code of the libavcodec call that
+  failed (`code: Int32`, required, from all three places that make it:
+  `avcodec_send_packet`, `avcodec_receive_frame`, and `avcodec_receive_frame` at the
+  end of the stream) and reports it through a new decoder callback,
+  `onHardwareFallback: (@Sendable (Int32) -> Void)?`, which the pipeline sets for a
+  **live** source only and forwards as `LiveEvent.decoderFellBackToCPU(code:)` to
+  `onLiveEvent`. A film's decoder has no callback and a film has no events, as
+  before. `LiveEvent` is itself unreleased, so no host has a `switch` over it that
+  the new case could break.
+
+  What does not change is the fall back itself: the same condition (on the hardware
+  route, and not given up on already), the same reopen on the CPU, the same latch
+  (`hardwareAbandoned`) that keeps the decoder from trying the hardware again. The
+  event is said once, **after** the CPU decoder is open - a reopen that fails throws
+  and nothing fell back to anything - from the feed queue, inside the decode call,
+  under no lock of the decoder's or the pipeline's, so the host's closure may read
+  both (`onLiveEvent` already promised that). A source that never decoded on the
+  hardware (the codec has none, the machine has none, `allowHardwareDecode` is off,
+  or the CPU deinterlacer took it) says nothing, and a failure after the fall back
+  is an error and not a second report. The code is libavcodec's, for a log: the
+  broken packet of the test comes back as `AVERROR_INVALIDDATA`.
+
+  Pinned by `testTheFallbackToTheCPUIsReportedWithItsCode`: the real fall back on
+  this Mac's VideoToolbox, made by a packet of 64 bytes of 0xFF, with the code the
+  failing call returned, once, and nothing when the decoder is on the CPU from the
+  start (the counter-proof) or fails again afterwards; the seam called with a code
+  that is the test's own, which must come out unchanged and only after the CPU is
+  open; the pipeline's event for a live source, read from another thread inside the
+  callback so that a lock held would show, and none for the same source as a film
+  or for a live source on the CPU; and a scan of the decoder's source for the three
+  places, with controls that show it catches a call without a code, with a constant,
+  with another call's variable, and one hiding behind a comment.
+
+  *What is not shown.* Only the `avcodec_send_packet` place was made to fail (that
+  is where a broken packet fails on the hardware route); the two `avcodec_receive_frame`
+  places are covered by the scan of the source, not by a run. Nothing here ran on a
+  device, and the parts that need VideoToolbox are skipped on a machine that has none.
+  Whether a real channel's failures come through these three calls is not examined.
+
 - **A software path that can join a live source: `LiveTuning`,
   `SourceProbe.openDetached(…, live:)`, `SoftwarePlaybackPipeline(…, live:)` and
   `load(probed:audioStreamIndex:)` (part 1 of 2: the input and the audio pick).**
@@ -380,6 +423,106 @@ source-compatible.)
   that reorders, and no `AVPlayer` ran against a throttled origin on iOS or tvOS.
 
 ### Fixed
+
+- **A picture whose pixels are not square carries the shape of its pixel.**
+  `SoftwareVideoDecoder` made each `CMSampleBuffer` from a bare `CVPixelBuffer`
+  and said nothing about the pixel aspect ratio, so PAL's 720x576 - 16:9 with
+  pixels of 64:45, or 4:3 with 16:15 - was shown at the 5:4 of its pixel count
+  whatever the programme is. `makeSampleBuffer` now attaches
+  `kCVImageBufferPixelAspectRatioKey` (horizontal and vertical spacing, reduced)
+  to the buffer; the format description takes it from there
+  (`kCMFormatDescriptionExtension_PixelAspectRatio`, which is where the display
+  layer reads it) and is rebuilt when it stops matching, so a channel that
+  switches between 4:3 and 16:9 inside the stream is followed picture by picture,
+  and a stream that does not change keeps the one description it has. There is no
+  switch for it: it is right for a film as much as for a channel.
+
+  Where the shape comes from: the container's word first
+  (`AVStream.sample_aspect_ratio`, Matroska's display size or MP4's `pasp`, new
+  `sampleAspectRatio:` parameter that `SoftwarePlaybackPipeline` fills from the
+  stream), the frame's own second - the order `av_guess_sample_aspect_ratio` and
+  `SourceProbe` use. Both are needed. `h264_anamorphic.mkv` is 720x576 with 64:45
+  in its container and 1:1 in its H.264, so reading the frames alone would have
+  changed nothing for it; a transport stream says nothing in its container and
+  says it in every sequence header, where it changes with the programme. A
+  container that says 1:1 has spoken, and the frame is not asked. Not a ratio
+  (0:1, a zero or negative part) says nothing.
+
+  Who it concerns: a source with non-square pixels that plays on the software
+  path - standard-definition broadcast and DVD-derived files above all. Who it
+  does not: a source with square pixels (1:1 in any spelling) or one that says
+  nothing, which gets nothing attached and is the picture it was, buffer and
+  description; the remux path (`FMP4SegmentWriter` already writes the ratio into
+  the stream it makes); AVPlayer. On the VideoToolbox route the buffer is the
+  decoder's own and VideoToolbox stamps it with what the bitstream says - measured
+  on this Mac: 1:1 for both fixtures - so an anamorphic container's word
+  overwrites that, and a square picture is left exactly as VideoToolbox made it.
+  Pinned by `testAnAnamorphicPictureCarriesItsPixelAspectRatio` (the fixture on
+  the CPU route, through the pipeline's renderer, on VideoToolbox and through the
+  deinterlacer, and the same fixture without the container's word carrying
+  nothing), `testASquarePixelPictureCarriesNone`, `testTheAspectFollowsAChangeInsideTheStream`
+  (4:3, 16:9, 4:3, square; in the same test a buffer the pool hands out again
+  carrying nothing from its last picture, and the change through the
+  deinterlacer) and `testTheContainerSaysFirstAndTheFrameWhenTheContainerDoesNot`.
+
+  *What is not shown.* Nothing here ran on a device or through an
+  `AVSampleBufferDisplayLayer`: what is read is the buffer's attachment and the
+  description's extension, which is what the layer reads. The VideoToolbox proofs
+  ran on this Mac's VideoToolbox and are skipped on a machine that has none.
+  `yadif_videotoolbox` frames are not covered (the build does not carry it). A
+  VideoToolbox picture whose container says 1:1 while its bitstream says a
+  non-square ratio keeps VideoToolbox's own statement; the CPU route would show it
+  square. Whether VideoToolbox hands a buffer back from its own pool with the
+  aspect ratio of its last picture, for a stream that goes from non-square to
+  unspecified, is not examined (the conversion pool of the CPU route does not:
+  measured, one buffer reused six times, nothing left over). A stream that says its
+  ratio in the bitstream alone (a transport stream)
+  is attached from its frames on the VideoToolbox route too; no fixture is such a
+  stream, so that is the code's reading and not a run - the CPU route and the
+  deinterlacer are the ones shown with frames that carry it.
+
+- **A deinterlaced picture is shown at its own time, not at twice it.** `bwdif`
+  and `yadif` in field mode put out two pictures for each one they take, and to
+  make room for the second they halve the time base of their output and double
+  the timestamps to match. `SoftwareVideoDecoder` read what came out in the
+  *stream's* time base, so every deinterlaced picture carried twice its time and
+  the picture ran at half speed against the sound. Measured on
+  `h264_interlaced.mkv` (25 fps, 75 frames, a Matroska of 1/1000): the graph's
+  time base is 1/2000, and the 150 pictures were stamped 0, 0.04, 0.08 … 5.96 s
+  for a stream that ends at 2.96 s, each with a duration of 40 ms where a field
+  lasts 20. The live probe (`claude/live-probe`, `37b1445`) found it on a channel
+  and fixed it behind an environment switch; this is the fix without the switch,
+  because it is right for every source.
+
+  Each frame is now read in the time base its graph says it was stamped in
+  (`av_buffersink_get_time_base`) - the pictures that come out as the stream is
+  read and the tail that comes out at its end (the probe fixed only the first).
+  The stream's own time base is not the unit it is converted to first, on
+  purpose: that conversion rounds to whole ticks, and in a coarse base (1/25, as
+  in an interlaced MXF or AVI) it puts the second field of a frame on the first
+  field of the next, two pictures at one time
+  (`testTheSecondFieldOfAFrameInACoarseTimeBaseIsNotRoundedOntoTheNextFrame`).
+
+  Who it concerns: a source whose field order is *declared* interlaced (tt, bb,
+  tb or bt) and that plays on the software path, a film as much as a channel -
+  and also one whose frames are all progressive, because the filter passes those
+  on one for one and doubles their timestamps just the same
+  (`h264_flagged_progressive.mkv`: 7.9 s long, its last picture shown at 15.9 s).
+  Who it does not: a source with no declared field order builds no filter, and
+  its pictures carry the very `CMTime` they always did, value and time scale; the
+  remux path has no software decoder to stamp anything. Pinned by
+  `testDeinterlacedFramesKeepTheStreamsTimeBase`: the first picture of each frame
+  at the packet's time, the second half a frame later, both lasting half a frame,
+  the last one within a frame of the stream's end, and - in the same test - the
+  declared-but-progressive stream coming out at its packets' times and the stream
+  that never meets the filter coming out unchanged.
+
+  *What is not shown.* Nothing here ran on a device. `yadif_videotoolbox` (the
+  GPU deinterlacer, which this FFmpeg build does not carry:
+  `SoftwareVideoDecoder.gpuDeinterlaceName` is `nil`) is covered by reading the
+  time base from the graph instead of assuming the CPU filter's, not by a run.
+  A frame without a `pts` takes the decoder's guess for its time, as it always
+  did; that case is not examined.
 
 - **A whole-file keyframe index with a few long GOPs is planned, not declined.**
   `SegmentPlan.keyframePlan` refused any index with a gap over 60 s
