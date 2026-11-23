@@ -14,8 +14,9 @@ import CoreMedia
 /// pipeline asks only when it has been given a `LiveTuning`). It is a small state
 /// machine under one lock because four different threads ask it:
 ///
-/// - the feed queue: decoded audio arrives, and the reader asks whether to go on
-///   reading while the clock is held;
+/// - the feed queue: decoded audio arrives, the first picture anchors the clock,
+///   the reader asks whether to go on reading while the clock is held, and a seek
+///   ends (`seekEnded`);
 /// - the caller of `play()` and `pause()`, which for a live source act from the
 ///   caller's thread (the feed queue of a live source is parked inside
 ///   `av_read_frame` and would serve them late);
@@ -27,7 +28,45 @@ import CoreMedia
 /// belong to; that is what makes "a pause that comes after a start stops the
 /// clock, and a pause that comes before it keeps the start from happening" true
 /// without a second lock. A closure must not call back into the gate. Events are
-/// the caller's to emit, *after* the call returns and the lock is gone.
+/// the caller's to emit, *after* the call returns and the lock is gone. The same
+/// holds for the pipeline's state: `play`, `pause` and `seekEnded` are the three
+/// things that start or stop the clock *because of what the host asked for*, and
+/// the pipeline changes (or reads) its state inside their closures, so that the
+/// state and the clock cannot be told apart in two halves by a seek that ends
+/// meanwhile. The lock order is this lock, then the pipeline's `stateLock`
+/// (never the other way round).
+///
+/// **No picture, no start.** The clock starts at the first picture's time (the
+/// *anchor*), never at another: a clock started where there is no picture yet
+/// would be parked on the first picture when it comes, and nothing would start
+/// it again. So a source with both tracks whose first picture has not come when
+/// `play()` does (the sound came first, and `load` stopped at the sound's cap)
+/// *holds*; and whichever of the limits is reached while there is no picture
+/// waits for one: the clock then starts **at the anchor**, the moment there is
+/// one (`anchored`), by the limit that was reached. A source with one track has
+/// nothing to wait for (`GateOpener.noGate`).
+///
+/// **What a hold costs.** While the clock is held the pipeline's reader goes on
+/// past every cap it has, because the sound is behind the picture in the stream
+/// and a reader that stops never sees it.
+///
+/// - The caps a film shrinks under memory pressure (a quarter of the byte cap, a
+///   video depth of 2) are lifted too, and **the hold's own cap does not shrink
+///   under pressure either**: `holdFrames` and `holdBytes` (96 pictures and
+///   128 MiB by default) are the same however the system feels. What catches
+///   memory pressure during a hold is not this gate but the host's memory guard
+///   (`pendingVideoBytes`, `decodedFootprint`).
+/// - Decoded audio collects in the pipeline's pending audio with **no count limit
+///   of its own**. What bounds it is how long the hold lasts: at most
+///   `maxWaitMilliseconds` of input once there is a picture to start the clock on
+///   (a live input arrives in real time, so that is that much audio: 1.5 s of
+///   stereo at 48 kHz is about 0.6 MB decoded, a 5.1 channel one about 1.7 MB) —
+///   and, indirectly, `holdFrames` / `holdBytes`, which end the hold as soon as
+///   the pictures held reach them, because the reader reads on only while it holds.
+/// - **Before the first picture the hold has no deadline**: the clock has nothing
+///   to start on, and a reader that stopped would never see the picture. That
+///   span ends with the picture, or with the host's `stop()` — the host's own
+///   limit for a source that shows no picture is what bounds it.
 final class LiveStartGate: @unchecked Sendable {
 
     /// What the reader's question "may I go on reading for the audio?" found.
@@ -54,6 +93,20 @@ final class LiveStartGate: @unchecked Sendable {
         case stillHolding
     }
 
+    /// What `seekEnded` did.
+    enum SeekEnd: Equatable {
+        /// The gate is off (`deactivate()`): nothing happened.
+        case ignored
+        /// The host's last word is a pause (or the pipeline is not in a state a clock
+        /// runs in): the clock stays where the seek parked it.
+        case stayedStopped
+        /// The host's last word is play, and the clock is held: the sound, the limit
+        /// or the cap starts it, as they would have without the seek.
+        case stillHolding
+        /// The host's last word is play, and the clock had started: it runs again.
+        case resumed
+    }
+
     private enum Phase { case idle, holding, started }
 
     private let lock = NSLock()
@@ -68,6 +121,9 @@ final class LiveStartGate: @unchecked Sendable {
     /// until the first picture has anchored it.
     private var anchor: CMTime?
     private var decodedAudioEnd = CMTime.invalid
+    /// The hold's time limit ran out while there was no anchor to start the clock
+    /// on: the first picture starts it (`anchored`). Per hold.
+    private var limitRanOut = false
     private var inactive = false
     private var acquisitionCount = 0
 
@@ -103,9 +159,26 @@ final class LiveStartGate: @unchecked Sendable {
         }
     }
 
-    /// The clock was parked on the first picture.
-    func anchored(at time: CMTime) {
-        locked { anchor = time }
+    /// The clock was parked on the first picture. When the hold is waiting for
+    /// exactly this — the sound already covers the picture, or the hold's limit
+    /// ran out before there was a picture — this call starts the clock **at
+    /// `time`** and says what let it.
+    func anchored(at time: CMTime, start: () -> Void) -> GateOpener? {
+        locked {
+            anchor = time
+            guard !inactive, phase == .holding else { return nil }
+            let opener: GateOpener
+            if audioCoversTheFirstPicture {
+                opener = .audio
+            } else if limitRanOut {
+                opener = .timer
+            } else {
+                return nil
+            }
+            phase = .started
+            start()
+            return opener
+        }
     }
 
     /// Decoded audio up to `end` is in hand. When that is what the hold waits
@@ -132,58 +205,115 @@ final class LiveStartGate: @unchecked Sendable {
         }
     }
 
-    // MARK: - From the host's thread
-
-    /// `play()`. `start` receives the anchor (`nil` before the first picture has
-    /// anchored the clock) and starts the clock.
-    func play(start: (CMTime?) -> Void) -> Play {
+    /// A seek has ended: the renderers were flushed and refilled (a renderer
+    /// recovery), or the source refused the seek, and the clock stands where the
+    /// seek parked it.
+    ///
+    /// What the seek found when it began is not what decides whether the clock
+    /// runs again: the host's `play()` and `pause()` of a live source do not wait
+    /// for the feed queue the seek runs on, so one can have come while the seek
+    /// was working, and the host's **last** word is the one that counts.
+    /// `playing` says whether it is play (it is asked under this lock, which every
+    /// `play`, `pause` and opener takes, so the answer cannot change under the
+    /// decision), and this call starts the clock with `start` when it is play and
+    /// the clock is not held. A clock that is held is the hold's to start.
+    func seekEnded(playing: () -> Bool, start: () -> Void) -> SeekEnd {
         locked {
             guard !inactive else { return .ignored }
+            guard playing() else { return .stayedStopped }
             switch phase {
             case .started:
-                start(anchor)
+                start()
                 return .resumed
             case .holding:
                 return .stillHolding
             case .idle:
-                guard hasVideo, hasAudio, anchor != nil else {
-                    phase = .started
-                    start(anchor)
-                    return .started(.noGate)
-                }
-                if audioCoversTheFirstPicture {
-                    phase = .started
-                    start(anchor)
-                    return .started(.audio)
-                }
-                phase = .holding
-                generation += 1
-                return .holding(generation: generation)
+                // Not reachable: the state is `.playing` only after a `play()`, and
+                // a `play()` moves the phase on (and a `pause()` that ends a hold
+                // moves the state to `.paused` in the same breath).
+                return .stayedStopped
             }
         }
     }
 
-    /// `pause()`: a hold that is on ends (a later `play()` decides afresh), and
-    /// `stopClock` runs with the lock held, so it cannot fall between an opener's
-    /// decision and the opener's start.
-    func pause(stopClock: () -> Void) {
+    // MARK: - From the host's thread
+
+    /// `play()`. `start` receives the anchor (`nil` before the first picture has
+    /// anchored the clock) and starts the clock — when this call is what starts
+    /// it. `accepted` runs for every outcome but `.ignored`, after the decision
+    /// and under the same lock: it is where the pipeline's state becomes
+    /// `.playing`, in the same breath as the clock.
+    func play(start: (CMTime?) -> Void, accepted: () -> Void) -> Play {
         locked {
-            if phase == .holding { phase = .idle }
-            stopClock()
+            guard !inactive else { return .ignored }
+            let outcome: Play
+            switch phase {
+            case .started:
+                start(anchor)
+                outcome = .resumed
+            case .holding:
+                outcome = .stillHolding
+            case .idle:
+                if !(hasVideo && hasAudio) {
+                    // One track: nothing to wait for. (This is the only place the clock
+                    // starts without an anchor, and it is for a source that has no
+                    // picture to anchor it, or no sound to wait for.)
+                    phase = .started
+                    start(anchor)
+                    outcome = .started(.noGate)
+                } else if audioCoversTheFirstPicture {
+                    // Both tracks, and the sound already covers the first picture.
+                    phase = .started
+                    start(anchor)
+                    outcome = .started(.audio)
+                } else {
+                    // Both tracks, and anything else holds the clock — also when there
+                    // is no picture yet: the clock has nothing to start on (see the
+                    // type's note).
+                    phase = .holding
+                    limitRanOut = false
+                    generation += 1
+                    outcome = .holding(generation: generation)
+                }
+            }
+            accepted()
+            return outcome
         }
     }
 
-    /// The gate's timer, for the hold of `generation`.
+    /// `pause()`: a hold that is on ends (a later `play()` decides afresh), and
+    /// `apply` runs with the lock held, so it cannot fall between an opener's
+    /// decision and the opener's start. It stops the clock, and it is where the
+    /// pipeline's state becomes `.paused`.
+    func pause(apply: () -> Void) {
+        locked {
+            if phase == .holding {
+                phase = .idle
+                limitRanOut = false
+            }
+            apply()
+        }
+    }
+
+    /// The gate's timer, for the hold of `generation`. With no picture yet there
+    /// is nothing to start the clock on: the limit is remembered, the hold goes
+    /// on, and the first picture starts the clock (`anchored`).
     func timerFired(generation fired: Int, start: () -> Void) -> GateOpener? {
         locked {
             guard !inactive, phase == .holding, generation == fired else { return nil }
+            guard anchor != nil else {
+                limitRanOut = true
+                return nil
+            }
             phase = .started
             start()
             return .timer
         }
     }
 
-    /// `stop()` or a failure: nothing may start the clock any more.
+    /// `stop()` or a failure: nothing may start the clock any more. This does not
+    /// open the gate: no closure runs, nothing is reported as a start, and every
+    /// call after it finds the gate off.
     func deactivate() {
         locked { inactive = true }
     }

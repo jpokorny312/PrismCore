@@ -102,6 +102,25 @@ public struct LiveTuning: Sendable, Equatable {
     /// audio is behind the picture in the stream and a reader that stops never
     /// sees it. It opens on whichever of three things comes first, and the
     /// pipeline says which (`LiveEvent.clockStarted(by:)`).
+    ///
+    /// **A clock starts on a picture.** It starts at the first picture's time and
+    /// at no other, so a hold that has no picture yet (the sound came first, and
+    /// the pipeline's `load` stopped at the sound's cap before the first keyframe)
+    /// stays a hold, and the first picture starts the clock the moment it
+    /// anchors it — by the sound if that covers it already, else by the limit if
+    /// that has run out. A source with one track has nothing to wait for.
+    ///
+    /// **What a hold costs, in plain words.** While the clock is held the reader
+    /// goes on past *all* its caps, the ones a film shrinks under memory pressure
+    /// too; the hold's own cap below (`holdFrames`, `holdBytes`) **does not shrink
+    /// under memory pressure either**. A host that wants to react to pressure
+    /// during a hold does it itself: the memory guard of the app reads
+    /// `SoftwarePlaybackPipeline.pendingVideoBytes` and `decodedFootprint` for
+    /// that. Decoded audio collects meanwhile with **no count limit of its own**;
+    /// what bounds it is the length of the hold — at most `maxWaitMilliseconds`
+    /// of a live input once there is a picture (at 48 kHz, 1.5 s is about 0.6 MB
+    /// of stereo decoded, about 1.7 MB of 5.1) — and, indirectly, `holdFrames` /
+    /// `holdBytes`, which end the hold as soon as the pictures held reach them.
     public struct Gate: Sendable, Equatable {
 
         /// The audio must reach this far past the first picture, in
@@ -111,7 +130,12 @@ public struct LiveTuning: Sendable, Equatable {
 
         /// The longest the clock is held, in milliseconds from `play()`. A
         /// channel whose audio does not come (or comes later than this) is
-        /// better with a picture and no sound than with neither.
+        /// better with a picture and no sound than with neither. A clock cannot
+        /// start before there is a picture to start it on: when the limit runs
+        /// out with none, the hold goes on and the first picture starts the clock
+        /// (`GateOpener.timer`), so a source that shows no picture at all has no
+        /// deadline from this field — the host's own limit for that is what
+        /// ends it.
         public var maxWaitMilliseconds: Int
 
         /// The most decoded pictures the pipeline holds while the clock is held
@@ -119,14 +143,16 @@ public struct LiveTuning: Sendable, Equatable {
         /// live). When the held pictures reach this the clock starts at once:
         /// the first audio buffers are late and dropped, the sound sets in a
         /// moment later — better than the reader standing still, which stops
-        /// it from ever seeing the audio.
+        /// it from ever seeing the audio. The same 96 whatever the memory
+        /// pressure: it does not shrink (see above).
         public var holdFrames: Int
 
         /// The same limit in bytes of decoded pictures, which is what matters
         /// for a large picture: a frame is about 1.4 MB at 720p and about 3.1 MB
         /// at 1080p, so 96 of them are about 130 MB and 300 MB, and this limit
         /// is the one that binds there. Whichever of the two is reached first
-        /// opens the gate.
+        /// opens the gate. 128 MiB whatever the memory pressure: it does not
+        /// shrink (see above).
         public var holdBytes: Int
 
         public init(

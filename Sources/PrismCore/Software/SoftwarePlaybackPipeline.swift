@@ -71,7 +71,9 @@ import Libavutil
 /// - **The clock does not start at the first picture** but when decoded audio
 ///   covers it (`LiveTuning.Gate`), because a live multiplex carries the audio
 ///   later than the picture of the same timestamp. The reader keeps reading
-///   while the clock is held, up to a cap on the pictures it holds.
+///   while the clock is held, up to a cap on the pictures it holds. It starts at
+///   a picture's time and at no other: with both tracks and no picture yet, the
+///   gate holds, and the first picture starts the clock.
 /// - **`play()` and `pause()` act from the caller's thread.** The feed queue of
 ///   a live source sits inside `av_read_frame` and would serve them after half a
 ///   second of audio has come in; for a film they go through the feed queue as
@@ -81,7 +83,11 @@ import Libavutil
 /// - **The moments of a start are reported** as `LiveEvent`s, and the memory the
 ///   decoded pictures take is readable (`pendingVideoBytes`, `decodedFootprint`).
 ///
-/// A `seek` is not a live operation: it does not consult the start gate.
+/// A `seek` is not a live operation (a live source cannot go back), but one does
+/// happen: a renderer's recovery re-feeds the renderers from where the reader is.
+/// Its end gives the clock back without overriding a `play()` or `pause()` that
+/// came meanwhile (they do not wait for the feed queue), and without starting a
+/// clock the start gate is holding (`finishLiveSeek`).
 ///
 /// `live: nil` is the film path of every release before, byte for byte: no
 /// gate, no event, no sleep, no lock the film path did not take before.
@@ -673,6 +679,15 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    /// Start (or resume) playback.
+    ///
+    /// A film's `play()` goes through the feed queue, so one made while `load` is
+    /// still running waits behind it and takes effect when it has finished. **A
+    /// live source's does not wait for anything** (`playLive`): it acts on the
+    /// caller's thread, and so finds a pipeline that is still `.loading` in a state
+    /// it cannot play from and **does nothing** — the call is lost, not queued. Call
+    /// it once `load` has returned; a host plays after its own "ready", which is
+    /// when that is.
     public func play() {
         // A live source starts from the caller's thread, and through its start
         // gate; a film goes through the feed queue, as it always did.
@@ -691,6 +706,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    /// Pause playback. Only a pipeline that is `.playing` is paused. A film's
+    /// `pause()` goes through the feed queue like its `play()` (behind a `load` that
+    /// is still running); a live source's acts at once, on the caller's thread — see
+    /// `play()` for what that means before `load` has returned. (Either way a
+    /// `pause()` made while loading finds nothing playing and pauses nothing.)
     public func pause() {
         if live != nil {
             pauseLive()
@@ -716,22 +736,28 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// the first picture, or there is nothing to wait for) or is held (the timer
     /// is then set, and the reader reads on until the audio, the timer or the
     /// cap opens the gate). The state is `.playing` either way: the host asked
-    /// for play, and the clock follows within the gate's limit.
+    /// for play, and the clock follows within the gate's limit. The state moves
+    /// **inside the gate's lock**, in the same breath as the clock: a seek that
+    /// ends meanwhile (`finishLiveSeek`) reads it under that lock and so finds the
+    /// clock and the state together.
     private func playLive() {
         guard let startGate, storedStateIsResumable else { return }
-        let outcome = startGate.play { anchor in
-            timeline.setRate(1, time: anchor == nil ? .zero : timeline.currentTime)
-        }
+        var moved = false
+        let outcome = startGate.play(
+            start: { anchor in
+                timeline.setRate(1, time: anchor == nil ? .zero : timeline.currentTime)
+            },
+            accepted: { moved = moveStateIfResumable(to: .playing) }
+        )
+        if moved { onStateChange?(.playing) }
         switch outcome {
         case .ignored:
             return
         case .resumed, .stillHolding:
-            setStateIfResumable(.playing)
+            break
         case .started(let opener):
-            setStateIfResumable(.playing)
             emit(.clockStarted(by: opener))
         case .holding(let generation):
-            setStateIfResumable(.playing)
             timing.after(live?.gate.maxWaitMilliseconds ?? 0) { [weak self] in
                 self?.gateTimerFired(generation: generation)
             }
@@ -743,11 +769,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// `playLive` is — and for the order it keeps: a `pause()` queued on the feed
     /// queue would run *after* a `play()` that came behind it and undo it.
     /// Pausing ends a hold that is on; the gate's lock is what orders the pause
-    /// against whatever is about to start the clock.
+    /// against whatever is about to start the clock, and the state moves inside
+    /// it, with the clock (see `playLive`).
     private func pauseLive() {
         guard let startGate, state == .playing else { return }
-        startGate.pause { timeline.setRate(0, time: timeline.currentTime) }
-        setStateIfResumable(.paused)
+        var moved = false
+        startGate.pause {
+            timeline.setRate(0, time: timeline.currentTime)
+            moved = moveStateIfResumable(to: .paused)
+        }
+        if moved { onStateChange?(.paused) }
     }
 
     /// The gate's timer ran out for the hold of `generation` (any thread).
@@ -794,6 +825,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             guard seekDemuxer(input, to: time) || forceRefill else {
                 // A source with no index (raw MPEG-2 TS) can refuse; leaving the
                 // demuxer where it is beats tearing the session down.
+                if live != nil { finishLiveSeek(resumingAt: { timeline.currentTime }); return }
                 setState(wasPlaying ? .playing : .paused)
                 if wasPlaying { timeline.setRate(1, time: timeline.currentTime) }
                 return
@@ -836,12 +868,37 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // so don't restart the clock on a position nobody wants.
                 return
             }
+            if live != nil {
+                finishLiveSeek(resumingAt: { anchorTime })
+                pump()
+                return
+            }
             setState(wasPlaying ? .playing : .paused)
             if wasPlaying {
                 timeline.setRate(1, time: anchorTime)
             }
             pump()
         }
+    }
+
+    /// The end of a seek of a **live** source — a renderer recovery, or a seek the
+    /// source refused — which does not write the state and does not read
+    /// `wasPlaying`. A film's `play()` and `pause()` are queued behind a seek on
+    /// the feed queue, so what the seek found at its start is still what is true at
+    /// its end; a live source's run on the caller's thread and can have come while
+    /// the seek was flushing and refilling. Restoring the state from `wasPlaying`
+    /// would then overwrite them — a `play()` ends as `.paused` with a clock that
+    /// runs (and a later `pause()` is refused for want of a playing state), a
+    /// `pause()` as `.playing` with a clock that was started again — so the host's
+    /// last word stands, and the seek only gives the clock back what it took: the
+    /// gate (`seekEnded`) reads the state under its own lock and starts the clock at
+    /// `time` when the state is `.playing` and the clock is not being held for the
+    /// sound.
+    private func finishLiveSeek(resumingAt time: () -> CMTime) {
+        _ = startGate?.seekEnded(
+            playing: { state == .playing },
+            start: { timeline.setRate(1, time: time()) }
+        )
     }
 
     private func isCurrentSeek(_ generation: UInt64) -> Bool {
@@ -1451,7 +1508,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // The caps are for a clock that runs. While it is held the reader
                 // goes on past them — the audio is behind the picture in the
                 // stream, and a reader that stops here never sees it — and the
-                // gate's own cap (`isHoldingTheClock`) is the bound.
+                // gate's own cap (`isHoldingTheClock`) is the bound. All of them:
+                // the ones shrunk under memory pressure (`underMemoryPressure`:
+                // a quarter of the byte cap, a depth of 2) are lifted too, and the
+                // gate's cap does not shrink under pressure — that is for the
+                // host's memory guard (`pendingVideoBytes`) to catch. The pending
+                // audio has no count limit while the hold lasts: its bound is the
+                // hold's length (`LiveStartGate`).
                 if (videoCapped || audioCapped) && !holding { pauseFeedLoop(); return }
 
                 try readAndDecodeOnePacket()
@@ -1619,15 +1682,15 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// The state moves only from one a host could have played or paused in. The
     /// live transport calls (`playLive`, `pauseLive`) run on the caller's thread,
     /// so a `stop()` can have come between their check and their change, and the
-    /// change must not turn an idle pipeline back into a playing one.
-    private func setStateIfResumable(_ newState: State) {
-        let changed: Bool = stateLock.withLock {
+    /// change must not turn an idle pipeline back into a playing one. Returns
+    /// whether it moved; **the caller tells `onStateChange`**, outside every lock
+    /// (the live transport calls move the state inside the gate's lock).
+    private func moveStateIfResumable(to newState: State) -> Bool {
+        stateLock.withLock {
             guard storedState == .paused || storedState == .playing, storedState != newState else { return false }
             storedState = newState
             return true
         }
-        guard changed else { return }
-        onStateChange?(newState)
     }
 
     /// What a decoded frame costs in memory: the pixel buffer's planes as
@@ -1829,7 +1892,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     storedDroppedAudioPackets += 1
                     return storedDroppedAudioPackets
                 }
-                if dropped >= Self.maxDroppedAudioPackets { joiningAudio = false }
+                if dropped >= Self.maxDroppedAudioPackets {
+                    joiningAudio = false
+                    // The audio's join ends here too, by giving up: the host is told
+                    // what the join cost before the packet after this one is the error.
+                    if live != nil { reportJoinIfOver() }
+                }
             }
         default:
             break   // a stream we didn't select (second audio track, subtitles)
@@ -1907,8 +1975,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         clockAnchored = true
         timeline.setRate(0, time: time)
         // After the clock is parked on it, so a `play()` that finds the anchor
-        // finds the clock there too.
-        startGate?.anchored(at: time)
+        // finds the clock there too. A live hold that was waiting for exactly this
+        // picture (the sound had come first, or the hold's limit had run out with
+        // no picture to start on) starts the clock here, AT the anchor — and the
+        // start is reported after the gate's lock is gone, before the picture
+        // itself has been handed to the display layer.
+        let opener = startGate?.anchored(at: time, start: { timeline.setRate(1, time: time) })
+        if let opener { emit(.clockStarted(by: opener)) }
     }
 
     private var storedStateIsResumable: Bool {
