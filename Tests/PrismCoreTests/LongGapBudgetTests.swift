@@ -72,7 +72,8 @@ struct LongGapBudgetTests {
         let entries = try #require(plan(film, budget(reads, rate: 1_000_000, available: 4 << 30)))
         #expect(entries == plan(film, nil))
         #expect(entries.map(\.duration).max() == 130)
-        #expect(reads.notices.isEmpty)
+        // The grant is said too, once (what it says is pinned by test 9).
+        #expect(reads.notices.count == 1)
     }
 
     @Test("2: the same index with a segment over the budget is not planned - the film plays in order")
@@ -116,7 +117,12 @@ struct LongGapBudgetTests {
         let withoutFigure = try #require(plan(film, budget(reads, rate: 7_500_000, available: nil)))
         #expect(withoutFigure == plan(film, nil))
         #expect(reads.source == 0, "the Mac asks nothing of the source")
-        #expect(reads.notices.isEmpty)
+        // It says so, once, and with nothing to estimate and nothing to hold it to the line carries the gap alone.
+        let line = try #require(reads.notices.first)
+        #expect(reads.notices.count == 1)
+        #expect(line.contains("no memory limit"), "\(line)")
+        #expect(line.contains("longest gap 130 s"), "\(line)")
+        #expect(!line.contains("MiB"), "a figure that was never read in \(line)")
         // The counter-proof: the same rate with a figure for the memory is refused.
         #expect(plan(film, budget(rate: 7_500_000, available: 1 << 30)) == nil)
     }
@@ -179,31 +185,58 @@ struct LongGapBudgetTests {
 
     // MARK: - What is said
 
-    @Test("9: a refusal is said once, with the estimate, the budget and the longest gap, and nothing that names a film; a grant says nothing")
-    func theRefusalIsSaid() throws {
+    @Test("9: every check is said once, granted or refused, with the longest gap, the estimate, the budget and the memory available - and nothing that names a film")
+    func everyCheckIsSaidOnce() throws {
         let film = filmWithTwoLongGOPsAtTheEnd()
+        let available: Int64 = 2 << 30
+        let budgetMiB = mebibytes(Double(LongGapBudget.budgetBytes(availableBytes: available)))
+        let availableMiB = mebibytes(Double(available))
+        #expect(availableMiB == 2_048)
+
+        // Refused, the segment over the budget.
         let refused = Reads()
-        #expect(plan(film, budget(refused, rate: 7_500_000, available: 2 << 30)) == nil)
+        #expect(plan(film, budget(refused, rate: 7_500_000, available: available)) == nil)
         let line = try #require(refused.notices.first)
         #expect(refused.notices.count == 1)
-        let budgetMiB = mebibytes(Double(LongGapBudget.budgetBytes(availableBytes: 2 << 30)))
+        #expect(line.hasPrefix("long GOP not planned"), "\(line)")
         #expect(line.contains("estimated at \(mebibytes(130 * 7_500_000)) MiB"), "\(line)")
         #expect(line.contains("budget of \(budgetMiB) MiB"), "\(line)")
+        #expect(line.contains("available \(availableMiB) MiB"), "\(line)")
         #expect(line.contains("longest gap 130 s"), "\(line)")
         #expect(!line.contains("/") && !line.contains("://"), "a path or an address in \(line)")
 
+        // Refused, nothing to estimate from.
         let unknown = Reads()
-        #expect(plan(film, budget(unknown, rate: nil, available: 2 << 30)) == nil)
+        #expect(plan(film, budget(unknown, rate: nil, available: available)) == nil)
         let unknownLine = try #require(unknown.notices.first)
+        #expect(unknown.notices.count == 1)
+        #expect(unknownLine.hasPrefix("long GOP not planned"), "\(unknownLine)")
         #expect(unknownLine.contains("cannot be estimated"), "\(unknownLine)")
         #expect(unknownLine.contains("budget \(budgetMiB) MiB"), "\(unknownLine)")
+        #expect(unknownLine.contains("available \(availableMiB) MiB"), "\(unknownLine)")
         #expect(unknownLine.contains("longest gap 130 s"), "\(unknownLine)")
 
-        // The counter-proof: a grant, and the Mac, say nothing.
+        // Granted: the same four figures. This is the line the memory of a device is read off when a film IS planned.
         let granted = Reads()
-        #expect(plan(film, budget(granted, rate: 1_000_000, available: 8 << 30)) != nil)
-        #expect(plan(film, budget(granted, rate: 7_500_000, available: nil)) != nil)
-        #expect(granted.notices.isEmpty)
+        #expect(plan(film, budget(granted, rate: 1_000_000, available: available)) != nil)
+        let grantLine = try #require(granted.notices.first)
+        #expect(granted.notices.count == 1)
+        #expect(grantLine.hasPrefix("long GOP planned"), "\(grantLine)")
+        #expect(grantLine.contains("estimated at \(mebibytes(130 * 1_000_000)) MiB"), "\(grantLine)")
+        #expect(grantLine.contains("budget of \(budgetMiB) MiB"), "\(grantLine)")
+        #expect(grantLine.contains("available \(availableMiB) MiB"), "\(grantLine)")
+        #expect(grantLine.contains("longest gap 130 s"), "\(grantLine)")
+        #expect(!grantLine.contains("/") && !grantLine.contains("://"), "a path or an address in \(grantLine)")
+
+        // One line per CHECK: the same budget asked twice says it twice; asked for a film with no gap over the cap - the
+        // counter-proof, same budget, same call - it says nothing more.
+        let twice = Reads()
+        let shared = budget(twice, rate: 1_000_000, available: available)
+        #expect(plan(film, shared) != nil)
+        #expect(plan(film, shared) != nil)
+        #expect(twice.notices.count == 2)
+        #expect(plan(ordinaryFilm(), shared) != nil)
+        #expect(twice.notices.count == 2, "a film with no gap over the cap said something")
     }
 
     // MARK: - Where the estimate and the figure come from
@@ -279,14 +312,47 @@ struct LongGapBudgetTests {
         #expect(withoutFigure?.basis == .keyframeIndex)
     }
 
-    @Test("12: the device's own figure - os_proc_available_memory() on iOS, tvOS and visionOS, none on the Mac")
-    func theDeviceFigure() {
-        let figure = LongGapBudget.deviceAvailableBytes()
-        #if os(macOS)
-        #expect(figure == nil)
-        #else
-        // Apple: 0 for a process that is not an app or is over its limit; a test host may be either.
-        #expect((figure ?? -1) >= 0)
-        #endif
+    // MARK: - The device's figure
+
+    @Test("12: on a Mac - macOS, an iOS app running on a Mac, Mac Catalyst - there is no figure and the OS is not asked; on a device it is what the OS says, 0 included")
+    func theDeviceFigureOnAMacAndOnADevice() {
+        let reads = Reads()
+        // The Mac: no figure, and the closure that would ask the OS is not called.
+        #expect(LongGapBudget.deviceFigure(isOnMac: true, osProcAvailable: { reads.memory += 1; return 3 << 30 }) == nil)
+        #expect(reads.memory == 0, "the OS was asked on a Mac")
+        // The counter-proof, the very same closure off the Mac: it is called once and its answer is the figure.
+        #expect(LongGapBudget.deviceFigure(isOnMac: false, osProcAvailable: { reads.memory += 1; return 3 << 30 }) == 3 << 30)
+        #expect(reads.memory == 1)
+        // 0 - a process that is not an app, or one over its limit - is a figure and not "none".
+        #expect(LongGapBudget.deviceFigure(isOnMac: false, osProcAvailable: { 0 }) == 0)
     }
+
+    @Test("12b: the figure decides: 0 from a device grants nothing, and the same index on a Mac is planned whatever the OS would say")
+    func theDeviceFigureDecides() {
+        let film = filmWithTwoLongGOPsAtTheEnd()
+        // A segment of 975 MB (60 Mbit/s), asked of the figure that `deviceAvailableBytes` makes from these inputs.
+        func planned(isOnMac: Bool, osProcAvailable: Int64) -> Bool {
+            let figure = LongGapBudget(
+                bytesPerSecond: { 7_500_000 },
+                availableBytes: { LongGapBudget.deviceFigure(isOnMac: isOnMac, osProcAvailable: { osProcAvailable }) },
+                notice: { _ in }
+            )
+            return plan(film, figure) != nil
+        }
+        #expect(!planned(isOnMac: false, osProcAvailable: 0))
+        #expect(!planned(isOnMac: false, osProcAvailable: 2 << 30))
+        #expect(planned(isOnMac: false, osProcAvailable: 8 << 30))
+        #expect(planned(isOnMac: true, osProcAvailable: 0))
+        #expect(planned(isOnMac: true, osProcAvailable: 2 << 30))
+    }
+
+    // What the platform wrapper makes of its flags - `isiOSAppOnMac` on iOS, `targetEnvironment(macCatalyst)` - is compiled
+    // only for those platforms and is not run here: no iPhone or iPad app and no Catalyst build runs in this test target.
+    // The one wrapper this target does run is the macOS one.
+    #if os(macOS)
+    @Test("12c: the platform wrapper on a Mac has no figure")
+    func theWrapperOnAMac() {
+        #expect(LongGapBudget.deviceAvailableBytes() == nil)
+    }
+    #endif
 }

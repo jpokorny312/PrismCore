@@ -74,13 +74,16 @@ struct SegmentPlan: Equatable {
     /// 1 GB at 60 Mbit/s, held in memory by `FMP4SegmentWriter` while it is cut: 1.9 GB resident
     /// at the peak on the Mac), and TARGETDURATION is the ceiling of the longest entry (138 there).
     ///
-    /// That memory is the limit of the exception, not only its cost: `LongGapBudget` grants it only
-    /// when the longest gap's segment, estimated from the source's own bytes per second, is at most a
-    /// quarter (`LongGapBudget.maxShareOfAvailableMemory`) of what the process may still allocate
-    /// (`os_proc_available_memory` on iOS, tvOS and visionOS, read when the film is planned; the Mac
-    /// has no such call and no limit). Over it, or with nothing to estimate from, the index stays
-    /// distrusted exactly as before the exception and the film plays in order. An index with no gap
-    /// over the cap is never asked: it reads neither the memory nor the source's size.
+    /// `LongGapBudget` holds the exception to that memory: it grants it only when the longest gap's
+    /// segment, estimated from the source's own bytes per second, is at most a quarter
+    /// (`LongGapBudget.maxShareOfAvailableMemory`) of what the process may still allocate
+    /// (`os_proc_available_memory` on iOS, tvOS and visionOS, read when the film is planned; the Mac,
+    /// an iPhone or iPad app running on a Mac and Mac Catalyst have no such figure and no limit).
+    /// Over it, or with nothing to estimate from, the index stays distrusted exactly as before the
+    /// exception and the film plays in order. That decides only whether the film is planned (and with
+    /// it whether a jump lands on the long GOP at once), not what `FMP4SegmentWriter` holds: played
+    /// in order the producer cuts the same segment and holds it once it reaches the credits. An index
+    /// with no gap over the cap is never asked: it reads neither the memory nor the source's size.
     ///
     /// No single gap may exceed this many seconds ...
     static let maxToleratedGapSeconds = 300.0
@@ -133,8 +136,9 @@ struct SegmentPlan: Equatable {
     ///
     /// `availableMemory` is what the long-GOP exception is held to (`LongGapBudget`): the bytes the
     /// process may still allocate, `nil` for no limit. The default is the device's own answer
-    /// (`os_proc_available_memory` on iOS, tvOS and visionOS, no limit on the Mac); a parameter so a
-    /// test can feed it. It is read only if an index needs the exception.
+    /// (`os_proc_available_memory` on iOS, tvOS and visionOS; no limit on the Mac, for an iPhone or
+    /// iPad app running on a Mac, or on Mac Catalyst); a parameter so a test can feed it. It is read
+    /// only if an index needs the exception.
     static func build(
         input: UnsafeMutablePointer<AVFormatContext>,
         videoStreamIndex: Int32,
@@ -352,9 +356,11 @@ struct SegmentPlan: Equatable {
     /// than one target still distrusts the map.
     ///
     /// `longGapBudget` holds the exception for a gap over the cap to the memory its segment
-    /// takes (`LongGapBudget`); `nil` - every call that predates it - is no limit. It is asked
-    /// last and only there, after the index has passed every other condition of the exception:
-    /// an index with no gap over the cap never reads it.
+    /// takes (`LongGapBudget`); `nil` - every call that predates it - is no limit. It decides
+    /// only whether the film is planned, not what `FMP4SegmentWriter` holds. It is asked last
+    /// and only there, after the index has passed every other condition of the exception, and
+    /// says its verdict once whichever way it goes: an index with no gap over the cap never
+    /// reads it and says nothing.
     static func keyframePlan(
         keyframes: [Int64],
         durationSeconds: Double,
@@ -392,8 +398,9 @@ struct SegmentPlan: Equatable {
                   longestGapSeconds <= maxToleratedGapSeconds,
                   overTheCapSeconds <= durationSeconds * maxLongGapShareOfDuration,
                   medianGapSeconds <= Double(targetSeconds) else { return nil }
-            // The exception is granted, and its price is a segment held in memory: pay it only if it fits. Asked
-            // last, so the memory is read - and a refusal said - only for an index nothing else refused.
+            // The exception is granted, and what it plans is a segment held in memory: plan it only if that fits.
+            // This decides only whether the film is planned, not what the writer holds (see `LongGapBudget`). Asked
+            // last, so the memory is read - and the verdict said - only for an index nothing else refused.
             if let longGapBudget, !longGapBudget.allows(segmentSeconds: longestGapSeconds) { return nil }
         }
         // Witness 2: coverage spans at least one target duration.
