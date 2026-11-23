@@ -226,8 +226,13 @@ struct TransportStreamFixture {
     ///   - firstAudioPES: only this many audio PES are kept. Sound that never
     ///     comes is a stream with one, so the demuxer still knows the track.
     ///   - pictures: the stream ends after this many video PES.
+    ///   - leadingAudioPES: this many of the audio PES (of those kept) come
+    ///     *before the first picture*, straight after the tables — a channel
+    ///     entered while its sound is flowing and its next keyframe is still to
+    ///     come. The rest follow the pictures as `lag` says. Each audio PES is
+    ///     seven AC-3 frames, 224 ms of sound.
     func withAudioBehindThePicture(
-        by lag: Double, firstAudioPES: Int? = nil, pictures: Int? = nil
+        by lag: Double, firstAudioPES: Int? = nil, pictures: Int? = nil, leadingAudioPES: Int = 0
     ) throws -> TransportStreamFixture {
         let video = pesUnits(pid: Self.videoPID)
         var audio = pesUnits(pid: Self.audioPID)
@@ -235,7 +240,8 @@ struct TransportStreamFixture {
         let audioTimes = try audio.map { try presentationSeconds(ofPESStartingIn: $0.firstPacket) }
 
         var merged = tablePackets()
-        var nextAudio = 0
+        for unit in audio.prefix(leadingAudioPES) { merged += unit.packets }
+        var nextAudio = min(leadingAudioPES, audio.count)
         var pictureFront = -Double.infinity
         for unit in video.prefix(pictures ?? video.count) {
             merged += unit.packets

@@ -30,6 +30,9 @@ class RecordingSink {
     /// The pull callback the pipeline installed; invoked the way a real renderer
     /// would once its queue drains.
     var requestBlock: (() -> Void)?
+    /// The queue the pipeline asked to be called back on (its feed queue): a real
+    /// renderer calls back there, and the feed loop is single-threaded because of it.
+    private var requestQueue: DispatchQueue?
 
     init(capacity: Int) {
         self.capacity = capacity
@@ -43,6 +46,7 @@ class RecordingSink {
     }
 
     func requestSamples(on queue: DispatchQueue, using block: @escaping () -> Void) {
+        requestQueue = queue
         requestBlock = block
     }
 
@@ -51,10 +55,19 @@ class RecordingSink {
         requestBlock = nil
     }
 
-    /// Play out everything held and ask for more — one renderer callback.
+    /// Play out everything held and ask for more — one renderer callback, **on the
+    /// queue the pipeline gave**, as a real renderer's is: the pipeline's pump then
+    /// never overlaps its own feed queue, and the queue a test reads is not written
+    /// from the test's thread while the feed queue reads it.
     func playOut() {
-        queued.removeAll()
-        requestBlock?()
+        guard let queue = requestQueue else {
+            queued.removeAll()
+            return
+        }
+        queue.sync {
+            queued.removeAll()
+            requestBlock?()
+        }
     }
 
     func discardQueue() {

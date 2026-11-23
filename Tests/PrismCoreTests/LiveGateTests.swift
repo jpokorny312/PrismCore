@@ -3,6 +3,7 @@ import Foundation
 import AVFoundation
 import CoreMedia
 import CoreVideo
+import Libavformat
 @testable import PrismCore
 
 // MARK: - Doubles
@@ -118,6 +119,101 @@ final class Teardown {
     func run() {
         for step in steps.reversed() { step() }
         steps = []
+    }
+}
+
+/// Where, inside a seek of the feed queue, a test holds the queue still.
+enum SeekPoint: String, CaseIterable {
+    /// The source refuses the seek (a channel cannot seek): the seek ends where it began.
+    case refused
+    /// A renderer recovery has flushed the renderers and has not refilled them yet.
+    case flush
+    /// A renderer recovery has refilled the first picture: the clock is parked on it
+    /// and the seek is about to end.
+    case firstPicture
+}
+
+/// The feed queue held still inside a seek, so that the host's thread can act while
+/// the seek is in flight: `arm(_:)`, make the seek happen, `waitUntilHeld()`, act,
+/// `release()`. The doubles the pipeline calls (`FailableVideoSink`, the demux seam)
+/// say where the queue is, and the queue stops at the point that was armed.
+final class SeekPause: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed: SeekPoint?
+    private let arrived = DispatchSemaphore(value: 0)
+    private let released = DispatchSemaphore(value: 0)
+
+    func arm(_ point: SeekPoint) { lock.withLock { armed = point } }
+
+    /// The feed queue is at `point`. If a test armed it, the queue stops here until
+    /// `release()` — and this returns true, once.
+    @discardableResult
+    func passing(_ point: SeekPoint) -> Bool {
+        let hold = lock.withLock { () -> Bool in
+            guard armed == point else { return false }
+            armed = nil
+            return true
+        }
+        guard hold else { return false }
+        arrived.signal()
+        released.wait()
+        return true
+    }
+
+    /// The feed queue stands at the armed point. False if it did not get there in time.
+    func waitUntilHeld() -> Bool { arrived.wait(timeout: .now() + 5) == .success }
+
+    func release() { released.signal() }
+}
+
+/// A video renderer that fails on command (the pipeline answers with a renderer
+/// recovery: a seek of its feed queue that flushes and refills) and says where that
+/// recovery has got to (`SeekPause`).
+final class FailableVideoSink: RecordingSink, VideoSampleSink {
+    /// The pipeline's answer to a failure, which it runs on the queue it asked for.
+    private struct Listener: @unchecked Sendable {
+        let queue: DispatchQueue
+        let handler: () -> Void
+    }
+
+    private let lock = NSLock()
+    private let pause: SeekPause
+    private var listener: Listener?
+    private var flushedSinceLastPicture = false
+
+    init(pause: SeekPause) {
+        self.pause = pause
+        super.init(capacity: 8)
+    }
+
+    func observeFailure(on queue: DispatchQueue, handler: @escaping () -> Void) {
+        lock.withLock { listener = Listener(queue: queue, handler: handler) }
+    }
+
+    func stopObservingFailure() { lock.withLock { listener = nil } }
+
+    /// The renderer reports that it can no longer render, as AVFoundation does on the
+    /// queue the pipeline asked for. False if the pipeline is not listening.
+    @discardableResult
+    func fail() -> Bool {
+        guard let listener = lock.withLock({ listener }) else { return false }
+        listener.queue.async { listener.handler() }
+        return true
+    }
+
+    func flush(removingDisplayedImage: Bool) {
+        discardQueue()
+        lock.withLock { flushedSinceLastPicture = true }
+        pause.passing(.flush)
+    }
+
+    override func enqueue(_ sampleBuffer: CMSampleBuffer) {
+        let first = lock.withLock { () -> Bool in
+            defer { flushedSinceLastPicture = false }
+            return flushedSinceLastPicture
+        }
+        if first { pause.passing(.firstPicture) }
+        super.enqueue(sampleBuffer)
     }
 }
 
@@ -284,6 +380,108 @@ struct LiveGateTests {
             Thread.sleep(forTimeInterval: 0.005)
         }
         return true
+    }
+
+    /// A pipeline whose feed queue a test can hold still inside a seek (`SeekPause`),
+    /// on a renderer that can fail (`FailableVideoSink`), with a seek that can be
+    /// refused. `live` nil is a film.
+    private struct SeekRig {
+        let pipeline: SoftwarePlaybackPipeline
+        let video: FailableVideoSink
+        let timeline: LockedTimeline
+        let time: ManualTiming
+        let pause: SeekPause
+    }
+
+    private func makeSeekRig(live: LiveTuning?, _ teardown: Teardown) -> SeekRig {
+        let pause = SeekPause()
+        let video = FailableVideoSink(pause: pause)
+        let timeline = LockedTimeline()
+        let time = ManualTiming()
+        let pipeline = SoftwarePlaybackPipeline(
+            videoSink: video, audioSink: RecordingAudioSink(), timeline: timeline,
+            allowHardwareDecode: false, live: live, timing: time.timing,
+            // The seek the test armed (`SeekPoint.refused`) is refused, as a channel's is;
+            // every other one is the real thing.
+            demuxSeek: { input, target in
+                if pause.passing(.refused) { return -1 }
+                return avformat_seek_file(input, -1, Int64.min, target, target, AVSEEK_FLAG_BACKWARD)
+            }
+        )
+        teardown.add { pipeline.stop() }
+        // A feed queue left standing inside a seek (a test that failed on its way there)
+        // must not keep `stop()` waiting: this runs first.
+        teardown.add { pause.release() }
+        return SeekRig(pipeline: pipeline, video: video, timeline: timeline, time: time, pause: pause)
+    }
+
+    /// What the host sees of a pipeline that is asked to play or pause: the state, and
+    /// whether the clock runs. They must not be told apart in two halves.
+    private struct Reading: Equatable, CustomStringConvertible {
+        let state: SoftwarePlaybackPipeline.State
+        let rate: Float
+        init(_ state: SoftwarePlaybackPipeline.State, _ rate: Float) {
+            self.state = state
+            self.rate = rate
+        }
+        var description: String { "\(state.rawValue), clock at rate \(rate)" }
+    }
+
+    private func reading(of rig: SeekRig) -> Reading { Reading(rig.pipeline.state, rig.timeline.rate) }
+
+    /// A seek of the rig's feed queue, held still at `point` while the host's call
+    /// `command` is made on this thread, then let go and waited for.
+    /// - Returns: what the pipeline read while the seek stood there, and after it ended.
+    private func interruptedSeek(
+        _ rig: SeekRig, at point: SeekPoint, host command: () -> Void = {}
+    ) throws -> (during: Reading, after: Reading) {
+        rig.pause.arm(point)
+        switch point {
+        case .refused:
+            rig.pipeline.seek(to: CMTime(seconds: 3, preferredTimescale: 90_000))
+        case .flush, .firstPicture:
+            try #require(rig.video.fail(), "the pipeline does not listen to its renderer")
+        }
+        let held = rig.pause.waitUntilHeld()
+        var during = reading(of: rig)
+        if held {
+            command()
+            during = reading(of: rig)
+        }
+        // Let go whether it stood there or not: a failure of the test must not park the queue.
+        rig.pause.release()
+        try #require(held, "the feed queue never reached the point \(point.rawValue) of a seek")
+        settle(rig.pipeline)
+        return (during, reading(of: rig))
+    }
+
+    /// Matroska with AC-3 in it (`h264_ac3_51_20s.mkv`), the blocks of the audio track
+    /// torn in the places the test says: the first two bytes of a block are the AC-3 sync
+    /// word, and `FF FF` is what a block looks like to the decoder when the join landed in
+    /// the middle of a frame. Matroska because it hands the decoder every block as it is; a
+    /// transport stream's AC-3 is re-framed by libavformat's parser, which drops what it
+    /// cannot sync on.
+    private func tornAC3File(blocks: Range<Int>) throws -> URL {
+        var bytes = [UInt8](try Data(contentsOf: fixture("h264_ac3_51_20s.mkv")))
+        // SimpleBlock of track 2: 82, a 16-bit timecode, the flags (keyframe), then the AC-3 frame.
+        var blockStarts: [Int] = []
+        for index in 4..<(bytes.count - 1)
+        where bytes[index] == 0x0B && bytes[index + 1] == 0x77 && bytes[index - 1] == 0x80 && bytes[index - 4] == 0x82 {
+            blockStarts.append(index)
+        }
+        try #require(blockStarts.count == 625, "the fixture has 625 AC-3 blocks (20 s of 32 ms frames)")
+        for block in blocks {
+            bytes[blockStarts[block]] = 0xFF
+            bytes[blockStarts[block] + 1] = 0xFF
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prismcore-live-\(UUID().uuidString).mkv")
+        try Data(bytes).write(to: url)
+        return url
+    }
+
+    private func isClockStart(_ event: LiveEvent) -> Bool {
+        if case .clockStarted = event { return true } else { return false }
     }
 
     // MARK: - The clock waits for the sound
@@ -807,6 +1005,468 @@ struct LiveGateTests {
         few.pipeline.stop()
         #expect(few.pipeline.pendingVideoBytes == 0)
         #expect(few.pipeline.decodedFootprint == 0)
+    }
+
+    // MARK: - Play and pause during a seek of the feed queue
+
+    @Test("A live play() or pause() that falls into a seek of the feed queue is not overwritten by it; a film's waits behind it")
+    func testALivePlayOrPauseDuringARendererRecoveryIsNotOverwritten() throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        // A Matroska file (it seeks, and its sound is interleaved with its picture): by the time the reader
+        // has stopped at its caps the sound covers the first picture, so nothing is held at `play()` and
+        // the clock starts there — and a renderer recovery goes back to the same first picture, so the
+        // sound still covers it.
+        let file = try fixture("h264_ac3_51_20s.mkv")
+
+        /// A pipeline that has loaded the stream — and, if `played`, has been asked to play.
+        func loaded(live: Bool, played: Bool) throws -> SeekRig {
+            let rig = makeSeekRig(live: live ? tuning() : nil, teardown)
+            try rig.pipeline.load(url: file)
+            settle(rig.pipeline)
+            if played {
+                rig.pipeline.play()
+                settle(rig.pipeline)
+                try #require(reading(of: rig) == Reading(.playing, 1), "the pipeline must be playing: \(reading(of: rig))")
+            } else {
+                try #require(reading(of: rig) == Reading(.paused, 0) && rig.timeline.starts == 0)
+            }
+            return rig
+        }
+
+        // The three places a seek of the feed queue can be at when the host's call arrives: a source that
+        // refuses it, a renderer recovery that has flushed, and one that has refilled the first picture.
+        for point in SeekPoint.allCases {
+            let at = "(seek at \(point.rawValue))"
+
+            // --- A live pause falls into the seek. It acts at once, and the seek's end — which read
+            // "playing" when it began — must not turn it back into play and start the clock again.
+            let pausing = try loaded(live: true, played: true)
+            let paused = try interruptedSeek(pausing, at: point) { pausing.pipeline.pause() }
+            #expect(paused.during == Reading(.paused, 0), "the pause acts at once \(at): \(paused.during)")
+            #expect(paused.after == Reading(.paused, 0), "the seek undid a pause \(at): \(paused.after)")
+            pausing.pipeline.play()
+            #expect(reading(of: pausing) == Reading(.playing, 1), "a play after it plays \(at)")
+
+            // --- A live play falls into the seek. It must not end as a state that says "paused" next to a
+            // clock that runs (a later pause() is refused then, and the clock cannot be stopped).
+            let playing = try loaded(live: true, played: false)
+            let played = try interruptedSeek(playing, at: point) { playing.pipeline.play() }
+            #expect(played.during == Reading(.playing, 1), "the play acts at once \(at): \(played.during)")
+            #expect(played.after == Reading(.playing, 1), "the seek undid a play \(at): \(played.after)")
+            playing.pipeline.pause()
+            #expect(reading(of: playing) == Reading(.paused, 0), "a pause after it pauses \(at): \(reading(of: playing))")
+
+            // --- Counter-proof: the same seek with no call in the middle leaves the state it found. The
+            // seek itself does stop the clock (so the calls above did fall into a seek in flight), and
+            // gives it back at its end only to a host that was playing.
+            let keepsPlaying = try loaded(live: true, played: true)
+            let stayedPlaying = try interruptedSeek(keepsPlaying, at: point)
+            #expect(stayedPlaying.during == Reading(.playing, 0), "the seek stops the clock \(at): \(stayedPlaying.during)")
+            #expect(stayedPlaying.after == Reading(.playing, 1), "a playing host's clock runs again \(at): \(stayedPlaying.after)")
+            let keepsPaused = try loaded(live: true, played: false)
+            let stayedPaused = try interruptedSeek(keepsPaused, at: point)
+            #expect(stayedPaused.after == Reading(.paused, 0), "a seek started a clock nobody asked for \(at): \(stayedPaused.after)")
+            #expect(keepsPaused.timeline.starts == 0)
+
+            // --- Counter-proof: a film's calls are queued behind the seek on the feed queue, as before:
+            // they have not happened while it stands, and the last of them stands after it.
+            let filmPausing = try loaded(live: false, played: true)
+            let filmPaused = try interruptedSeek(filmPausing, at: point) { filmPausing.pipeline.pause() }
+            #expect(filmPaused.during == Reading(.playing, 0), "a film's pause waits for the seek \(at): \(filmPaused.during)")
+            #expect(filmPaused.after == Reading(.paused, 0), "\(at): \(filmPaused.after)")
+            let filmPlaying = try loaded(live: false, played: false)
+            let filmPlayed = try interruptedSeek(filmPlaying, at: point) { filmPlaying.pipeline.play() }
+            #expect(filmPlayed.during == Reading(.paused, 0), "a film's play waits for the seek \(at): \(filmPlayed.during)")
+            #expect(filmPlayed.after == Reading(.playing, 1), "\(at): \(filmPlayed.after)")
+        }
+
+        // --- A seek that ends while the clock is held for the sound does not start it: the hold's own limit
+        // does, as it would have without the seek. (The counter-proof is above: with no hold the same seek
+        // gives a playing host its clock back.)
+        let silent = try TransportStreamFixture.load()
+            .withAudioBehindThePicture(by: 0.5, firstAudioPES: 1, pictures: 120).write()
+        teardown.add { try? FileManager.default.removeItem(at: silent) }
+        let limit = 400
+        for point in SeekPoint.allCases {
+            let at = "(seek at \(point.rawValue))"
+            let held = makeSeekRig(live: tuning(margin: 1000, maxWait: limit), teardown)
+            try held.pipeline.load(url: silent)
+            settle(held.pipeline)
+            let gate = try #require(held.pipeline.startGateForTesting)
+            held.pipeline.play()
+            settle(held.pipeline)
+            try #require(gate.snapshot.isHolding && held.timeline.starts == 0 && held.time.timerDelays == [limit],
+                         "the clock must be held for sound that does not come \(at)")
+            let seek = try interruptedSeek(held, at: point)
+            #expect(seek.after == Reading(.playing, 0), "a seek started a clock that is held for the sound \(at): \(seek.after)")
+            #expect(held.timeline.starts == 0)
+            #expect(gate.snapshot.isHolding, "the hold is still on \(at)")
+            held.time.fire(0)
+            #expect(reading(of: held) == Reading(.playing, 1), "the limit starts it \(at): \(reading(of: held))")
+            #expect(held.timeline.starts == 1)
+        }
+    }
+
+    @Test("At the end of a seek the clock runs again only when the host's last word is play and nothing holds it")
+    func testTheEndOfASeekRunsTheClockOnlyForPlayAndOnlyWhenNothingHoldsIt() {
+        let anchor = CMTime(value: 135_000, timescale: 90_000)
+        let covering = anchor + CMTime(seconds: 1, preferredTimescale: 90_000)
+
+        /// A gate in the phase `phase` says: not played yet, holding the clock, or with the clock started.
+        func gate(_ phase: String) -> LiveStartGate {
+            let gate = LiveStartGate(tuning: LiveTuning.Gate(
+                marginMilliseconds: 250, maxWaitMilliseconds: 1500, holdFrames: 96, holdBytes: 1 << 30))
+            gate.configure(video: true, audio: true)
+            _ = gate.anchored(at: anchor) {}
+            switch phase {
+            case "holding": _ = gate.play(start: { _ in }, accepted: {})
+            case "started":
+                _ = gate.play(start: { _ in }, accepted: {})
+                _ = gate.decodedAudio(end: covering) {}
+            default: break
+            }
+            return gate
+        }
+        /// What a seek's end found, and whether it started the clock.
+        func end(_ phase: String, playing: Bool, off: Bool = false) -> (LiveStartGate.SeekEnd, starts: Int) {
+            let gate = gate(phase)
+            if off { gate.deactivate() }
+            var starts = 0
+            return (gate.seekEnded(playing: { playing }, start: { starts += 1 }), starts)
+        }
+
+        // The clock had started and the host's last word is play: it runs again — the one case that starts it.
+        let resumed = end("started", playing: true)
+        #expect(resumed.0 == .resumed)
+        #expect(resumed.starts == 1)
+        // ... and not when the last word is a pause (the counter-proof of the case above).
+        let stopped = end("started", playing: false)
+        #expect(stopped.0 == .stayedStopped)
+        #expect(stopped.starts == 0)
+        // A clock that is held for the sound is the hold's to start, played or not.
+        let held = end("holding", playing: true)
+        #expect(held.0 == .stillHolding)
+        #expect(held.starts == 0)
+        #expect(end("holding", playing: false).0 == .stayedStopped)
+        #expect(end("holding", playing: false).starts == 0)
+        // Never played: nothing to give back.
+        for playing in [true, false] {
+            let idle = end("idle", playing: playing)
+            #expect(idle.0 == .stayedStopped, "playing: \(playing)")
+            #expect(idle.starts == 0, "playing: \(playing)")
+        }
+        // A gate that is switched off does nothing, whatever the host's word was.
+        for phase in ["idle", "holding", "started"] {
+            let off = end(phase, playing: true, off: true)
+            #expect(off.0 == .ignored, "phase \(phase)")
+            #expect(off.starts == 0, "phase \(phase)")
+        }
+    }
+
+    // MARK: - A gate with no first picture
+
+    @Test("A gate with both tracks and no first picture holds, and starts the clock at the picture, never at time 0")
+    func testAGateWithoutAnAnchorHoldsAndStartsTheClockAtTheAnchor() async throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        let source = try TransportStreamFixture.load()
+        // A channel entered while its sound flows and its next keyframe is still to come: 24 audio PES
+        // (5.4 s of sound) before the first picture — more than the reader takes before its caps stop it
+        // (96 buffers waiting and 32 at the renderer, 4.1 s). `load` ends with sound in hand and no picture.
+        let soundFirst = try source.withAudioBehindThePicture(by: 0.3, leadingAudioPES: 24)
+        let limit = 400
+
+        /// A channel tuned in, whose feed queue is then parked so that nothing is read between `play()`
+        /// and what the test looks at.
+        func tunedIn(
+            _ stream: TransportStreamFixture, live: LiveTuning
+        ) async throws -> (rig: Rig, gate: LiveStartGate, parked: DispatchSemaphore) {
+            let rig = try await tuneIn(stream, live: live, teardown)
+            let gate = try #require(rig.pipeline.startGateForTesting)
+            let parked = DispatchSemaphore(value: 0)
+            teardown.add { parked.signal() }
+            return (rig, gate, parked)
+        }
+        /// The precondition of the cases that have no first picture: sound is in hand, no picture is.
+        func requireNoPictureYet(_ rig: Rig, _ gate: LiveStartGate) throws {
+            try #require(gate.snapshot.anchor == nil, "load must end before the first picture")
+            try #require(gate.snapshot.decodedAudioEnd.isValid && !rig.audio.enqueued.isEmpty, "the sound must be in hand")
+            try #require(rig.video.enqueued.isEmpty && rig.timeline.starts == 0)
+        }
+        /// When the clock first ran, and where it was set to.
+        func firstStart(_ rig: Rig) -> CMTime? { rig.timeline.changes.first { $0.rate > 0 }?.time }
+
+        // --- 1. The sound in hand covers the picture when it comes: the clock stands until then, and starts at it.
+        let one = try await tunedIn(soundFirst, live: tuning(maxWait: limit))
+        try requireNoPictureYet(one.rig, one.gate)
+        one.rig.pipeline.blockFeedQueueForTesting(until: one.parked)
+        one.rig.pipeline.play()
+        // Asked to play with both tracks and no picture: the state follows the host, the clock holds, the
+        // limit is set — and nothing started at time 0, which the first picture would only have parked again.
+        #expect(one.rig.pipeline.state == .playing)
+        #expect(one.gate.snapshot.isHolding)
+        #expect(one.rig.timeline.starts == 0)
+        #expect(one.rig.time.timerDelays == [limit])
+        one.parked.signal()
+        settle(one.rig.pipeline)
+        let oneAnchor = try #require(one.gate.snapshot.anchor)
+        #expect(seconds(oneAnchor) > 1, "the first picture is not at time 0: a clock set there is not at the picture")
+        #expect(one.rig.timeline.starts == 1)
+        #expect(firstStart(one.rig) == oneAnchor, "the clock started at the first picture")
+        #expect(one.rig.timeline.rate == 1)
+        #expect(!one.rig.video.enqueued.isEmpty, "the picture is with the renderer")
+        #expect(!one.gate.snapshot.isHolding)
+        // The start is reported the moment the picture anchors the clock: before it is with the display layer.
+        #expect(one.rig.events.events == [
+            .firstStartablePacket, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
+            .clockStarted(by: .audio), .firstPictureEnqueued,
+        ])
+        one.rig.time.fire(0)
+        #expect(one.rig.timeline.starts == 1, "the limit finds the gate open")
+
+        // --- 2. The limit runs out before the picture: there is nothing to start the clock on, so it waits
+        // for the picture — with the limit remembered — and starts at it. (The sound can never cover the
+        // picture here: the margin is a minute.)
+        let two = try await tunedIn(soundFirst, live: tuning(margin: 60_000, maxWait: limit))
+        try requireNoPictureYet(two.rig, two.gate)
+        two.rig.pipeline.blockFeedQueueForTesting(until: two.parked)
+        two.rig.pipeline.play()
+        try #require(two.rig.time.timerDelays == [limit] && two.gate.snapshot.isHolding)
+        two.rig.time.fire(0)
+        #expect(two.rig.timeline.starts == 0, "a limit that ran out with no picture started the clock")
+        #expect(two.gate.snapshot.isHolding, "the hold goes on")
+        #expect(two.rig.events.events.filter(isClockStart).isEmpty)
+        two.parked.signal()
+        settle(two.rig.pipeline)
+        let twoAnchor = try #require(two.gate.snapshot.anchor)
+        #expect(two.rig.timeline.starts == 1)
+        #expect(firstStart(two.rig) == twoAnchor, "the clock started at the first picture")
+        #expect(two.rig.timeline.rate == 1)
+        #expect(!two.rig.video.enqueued.isEmpty)
+        #expect(two.rig.events.events == [
+            .firstStartablePacket, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
+            .clockStarted(by: .timer), .firstPictureEnqueued,
+        ])
+
+        // --- 3. A pause ends the hold, and the limit that had run out goes with it: the next play is a new
+        // hold with a new limit, which the picture does not find run out.
+        let three = try await tunedIn(soundFirst, live: tuning(margin: 60_000, maxWait: limit))
+        try requireNoPictureYet(three.rig, three.gate)
+        three.rig.pipeline.blockFeedQueueForTesting(until: three.parked)
+        three.rig.pipeline.play()
+        try #require(three.rig.time.timerDelays == [limit])
+        three.rig.time.fire(0)
+        three.rig.pipeline.pause()
+        #expect(three.rig.pipeline.state == .paused)
+        #expect(!three.gate.snapshot.isHolding)
+        three.rig.pipeline.play()
+        #expect(three.gate.snapshot.isHolding)
+        #expect(three.rig.time.timerDelays == [limit, limit])
+        three.parked.signal()
+        settle(three.rig.pipeline)
+        let threeAnchor = try #require(three.gate.snapshot.anchor)
+        #expect(three.rig.timeline.starts == 0, "the picture found the limit of a hold that a pause had ended")
+        #expect(three.gate.snapshot.isHolding)
+        three.rig.time.fire(0)
+        #expect(three.rig.timeline.starts == 0, "the first hold's limit is not the second's")
+        three.rig.time.fire(1)
+        #expect(three.rig.timeline.starts == 1)
+        #expect(firstStart(three.rig) == threeAnchor)
+
+        // --- Counter-proof: the same limit, with the first picture in hand when `play()` comes, starts
+        // the clock at once, at that picture — it is the missing picture that made the hold wait.
+        let four = try await tunedIn(try source.withAudioBehindThePicture(by: 1.8), live: tuning(margin: 60_000, maxWait: limit))
+        let fourAnchor = try #require(four.gate.snapshot.anchor, "this stream has its first picture when play() comes")
+        try #require(!four.rig.video.enqueued.isEmpty)
+        four.rig.pipeline.play()
+        settle(four.rig.pipeline)
+        try #require(four.gate.snapshot.isHolding && four.rig.timeline.starts == 0)
+        four.rig.time.fire(0)
+        #expect(four.rig.timeline.starts == 1)
+        #expect(firstStart(four.rig) == fourAnchor)
+        #expect(four.rig.events.events.filter(isClockStart) == [.clockStarted(by: .timer)])
+
+        // --- Counter-proof: a source without a sound track has nothing to wait for and starts at once.
+        let silent = makeRig(live: tuning(), teardown)
+        try silent.pipeline.load(url: try fixture("vp9.webm"))
+        settle(silent.pipeline)
+        let silentGate = try #require(silent.pipeline.startGateForTesting)
+        try #require(silentGate.snapshot.anchor != nil && silent.timeline.starts == 0)
+        silent.pipeline.play()
+        settle(silent.pipeline)
+        #expect(silent.timeline.starts == 1)
+        #expect(silent.events.events.filter(isClockStart) == [.clockStarted(by: .noGate)])
+    }
+
+    // MARK: - The edges of the gate
+
+    @Test("Sound that reaches the margin past the first picture opens the gate, by every route; one tick less does not")
+    func testTheGateOpensWhenTheSoundCoversThePictureByExactlyTheMargin() {
+        let gateTuning = LiveTuning.Gate(marginMilliseconds: 250, maxWaitMilliseconds: 1500, holdFrames: 96, holdBytes: 1 << 30)
+        let anchor = CMTime(value: 135_000, timescale: 90_000)             // 1.5 s
+        let edge = anchor + CMTime(value: 250, timescale: 1000)            // the margin past it
+        let tick = CMTime(value: 1, timescale: 90_000)
+
+        /// The three orders in which the facts reach the gate: the sound while the clock is held, the first
+        /// picture while the clock is held, and `play()` with both in hand.
+        enum Route: String, CaseIterable { case soundWhileHolding, pictureWhileHolding, playWithBoth }
+        /// What the gate did, the sound ending at `end`.
+        func run(_ route: Route, soundEndsAt end: CMTime) -> (opener: GateOpener?, holding: Bool, starts: Int) {
+            let gate = LiveStartGate(tuning: gateTuning)
+            gate.configure(video: true, audio: true)
+            var starts = 0
+            var opener: GateOpener?
+            switch route {
+            case .soundWhileHolding:
+                _ = gate.anchored(at: anchor) { starts += 1 }
+                _ = gate.play(start: { _ in starts += 1 }, accepted: {})
+                opener = gate.decodedAudio(end: end) { starts += 1 }
+            case .pictureWhileHolding:
+                _ = gate.play(start: { _ in starts += 1 }, accepted: {})
+                _ = gate.decodedAudio(end: end) { starts += 1 }
+                opener = gate.anchored(at: anchor) { starts += 1 }
+            case .playWithBoth:
+                _ = gate.anchored(at: anchor) { starts += 1 }
+                _ = gate.decodedAudio(end: end) { starts += 1 }
+                if case .started(let by) = gate.play(start: { _ in starts += 1 }, accepted: {}) { opener = by }
+            }
+            return (opener, gate.snapshot.isHolding, starts)
+        }
+
+        for route in Route.allCases {
+            // One tick short of the margin: the gate holds (the precondition of the line below: it does hold).
+            let short = run(route, soundEndsAt: edge - tick)
+            #expect(short.opener == nil, "\(route.rawValue): sound short of the margin opened the gate")
+            #expect(short.holding, "\(route.rawValue)")
+            #expect(short.starts == 0, "\(route.rawValue)")
+            // Exactly the margin: that is covered.
+            let exact = run(route, soundEndsAt: edge)
+            #expect(exact.opener == .audio, "\(route.rawValue): sound at exactly the margin did not open the gate")
+            #expect(!exact.holding, "\(route.rawValue)")
+            #expect(exact.starts == 1, "\(route.rawValue)")
+        }
+    }
+
+    @Test("A gate that was switched off starts no clock, reports no start, and is switched off, not opened")
+    func testAGateThatWasSwitchedOffStartsNoClockAndIsNotOpened() async throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+
+        // --- The gate: the same call reaches a gate that is on and a gate that was switched off while it held.
+        let anchor = CMTime(value: 135_000, timescale: 90_000)
+        let covering = anchor + CMTime(seconds: 1, preferredTimescale: 90_000)
+        enum Call: String, CaseIterable { case sound, holdCap, timer, play }
+        func holdingGate(off: Bool) -> LiveStartGate {
+            let gate = LiveStartGate(tuning: LiveTuning.Gate(
+                marginMilliseconds: 250, maxWaitMilliseconds: 1500, holdFrames: 96, holdBytes: 1 << 30))
+            gate.configure(video: true, audio: true)
+            _ = gate.anchored(at: anchor) {}
+            _ = gate.play(start: { _ in }, accepted: {})
+            if off { gate.deactivate() }
+            return gate
+        }
+        /// What the call opened, and how often a clock was started by it.
+        func drive(_ call: Call, on gate: LiveStartGate) -> (opener: GateOpener?, starts: Int, accepted: Bool) {
+            var starts = 0
+            var accepted = false
+            var opener: GateOpener?
+            switch call {
+            case .sound:
+                opener = gate.decodedAudio(end: covering) { starts += 1 }
+            case .holdCap:
+                if case .opened(let by) = gate.hold(roomLeft: false, start: { starts += 1 }) { opener = by }
+            case .timer:
+                opener = gate.timerFired(generation: 1) { starts += 1 }
+            case .play:
+                // A `play()` is the host's: a gate that is off accepts nothing, and so changes nothing.
+                // (On a gate that holds, a second play finds the hold already on.)
+                let outcome = gate.play(start: { _ in starts += 1 }, accepted: { accepted = true })
+                #expect(outcome == (accepted ? .stillHolding : .ignored))
+            }
+            return (opener, starts, accepted)
+        }
+        for call in Call.allCases {
+            let on = holdingGate(off: false)
+            let off = holdingGate(off: true)
+            try #require(on.snapshot.isHolding && off.snapshot.isHolding)
+            let opened = drive(call, on: on)
+            let ignored = drive(call, on: off)
+            if call == .play {
+                // The counter-proof is the host's call that is accepted while the gate is on.
+                #expect(opened.accepted, "\(call.rawValue): a gate that is on accepts the host's play")
+                #expect(!ignored.accepted, "\(call.rawValue): a gate that is off accepted the host's play")
+            } else {
+                #expect(opened.opener != nil && opened.starts == 1, "\(call.rawValue): the gate that was left on is opened by this call")
+                #expect(ignored.opener == nil && ignored.starts == 0, "\(call.rawValue): a gate that was switched off was opened")
+            }
+            // Off is not open: the gate never moved on from the hold it was in.
+            #expect(off.snapshot.isHolding, "\(call.rawValue)")
+        }
+
+        // --- The pipeline: the limit of a hold runs out after `stop()`. (Counter-proof: before it, it starts
+        // the clock and says so.)
+        let silent = try TransportStreamFixture.load().withAudioBehindThePicture(by: 0.5, firstAudioPES: 1, pictures: 120)
+        let limit = 400
+        for stopped in [false, true] {
+            let rig = try await tuneIn(silent, live: tuning(margin: 1000, maxWait: limit), teardown)
+            let gate = try #require(rig.pipeline.startGateForTesting)
+            rig.pipeline.play()
+            settle(rig.pipeline)
+            try #require(gate.snapshot.isHolding && rig.time.timerDelays == [limit] && rig.timeline.starts == 0)
+            if stopped { rig.pipeline.stop() }
+            rig.time.fire(0)
+            if stopped {
+                #expect(rig.timeline.starts == 0, "the limit of a stopped pipeline started its clock")
+                #expect(!rig.events.events.contains(where: isClockStart), "a stopped pipeline reported a start")
+                #expect(gate.snapshot.isHolding, "stopped is not opened")
+            } else {
+                #expect(rig.timeline.starts == 1)
+                #expect(rig.events.events.filter(isClockStart) == [.clockStarted(by: .timer)])
+            }
+        }
+    }
+
+    // MARK: - The join
+
+    @Test("A join that gives up is reported with what it cost, once, before the stream fails; one that succeeds is reported as before")
+    func testTheJoinIsReportedWhenTheAudioJoinGivesUp() throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        func isJoin(_ event: LiveEvent) -> Bool { if case .skippedPackets = event { return true } else { return false } }
+
+        /// A live pipeline on the fixture with the audio blocks `torn` damaged, its renderers playing out
+        /// and asking for more until the feed loop has read far enough into the stream (the 65th audio
+        /// block is 2 s in) — or has failed.
+        func play(torn: Range<Int>) throws -> Rig {
+            let file = try tornAC3File(blocks: torn)
+            teardown.add { try? FileManager.default.removeItem(at: file) }
+            let rig = makeRig(live: tuning(), teardown)
+            // A load that ends in the failure is the test's data, not a failure of the test: the state says so.
+            try? rig.pipeline.load(url: file)
+            settle(rig.pipeline)
+            for _ in 0..<60 where rig.pipeline.state != .failed { drain(rig, rounds: 1) }
+            return rig
+        }
+
+        // --- The audio never lets itself be joined: 70 blocks in a row are rejected, the join gives up at its
+        // bound (64 dropped) and the 65th is the error. The host is told what the join cost before it fails.
+        let hopeless = try play(torn: 0..<70)
+        #expect(hopeless.pipeline.state == .failed, "audio that is never accepted played on")
+        #expect(hopeless.pipeline.skippedPackets.audio == 64)
+        #expect(hopeless.events.events.filter(isJoin) == [.skippedPackets(video: 0, audio: 64)])
+
+        // --- Counter-proof: a join that succeeds after one rejected block is reported once, at the first
+        // sound, and the stream plays on.
+        let joined = try play(torn: 0..<1)
+        #expect(joined.pipeline.state != .failed, "\(String(describing: joined.pipeline.failureError))")
+        #expect(joined.events.events.filter(isJoin) == [.skippedPackets(video: 0, audio: 1)])
+
+        // --- Counter-proof: an error long after the sound has started is an error, not a join that gave up:
+        // the join was reported once, when the sound began, and the failure adds nothing.
+        let late = try play(torn: 10..<11)
+        #expect(late.pipeline.state == .failed, "a torn block after the sound had started was passed over")
+        #expect(late.events.events.filter(isJoin) == [.skippedPackets(video: 0, audio: 0)])
     }
 
     // MARK: - The tuning
