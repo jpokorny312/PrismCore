@@ -169,6 +169,85 @@ struct TransportStreamFixture {
         throw Failure(description: "no slice NAL in the first TS packet of video PES \(index)")
     }
 
+    // MARK: - Moving the sound
+
+    /// The transport packets of one PES (a picture, or a run of audio frames): the
+    /// one it starts in and every later packet of its PID up to the next start.
+    struct PESUnit {
+        /// The index of the TS packet the PES starts in, in the stream it was cut from.
+        let firstPacket: Int
+        let packets: [[UInt8]]
+    }
+
+    /// Every PES of one PID, as the packets that make it up, in stream order.
+    func pesUnits(pid wanted: Int) -> [PESUnit] {
+        var units: [PESUnit] = []
+        var first = 0
+        var current: [[UInt8]] = []
+        for index in 0..<(bytes.count / Self.packetSize) {
+            let base = index * Self.packetSize
+            guard (Int(bytes[base + 1] & 0x1F) << 8) | Int(bytes[base + 2]) == wanted else { continue }
+            if bytes[base + 1] & 0x40 != 0 {
+                if !current.isEmpty { units.append(PESUnit(firstPacket: first, packets: current)) }
+                first = index
+                current = []
+            }
+            if !current.isEmpty || bytes[base + 1] & 0x40 != 0 {
+                current.append(Array(bytes[base..<(base + Self.packetSize)]))
+            }
+        }
+        if !current.isEmpty { units.append(PESUnit(firstPacket: first, packets: current)) }
+        return units
+    }
+
+    /// The first packet of each table a demuxer finds the streams by (the service
+    /// description, the program association and the program map: every PID that
+    /// is neither the picture nor the sound), in the order they first come.
+    private func tablePackets() -> [[UInt8]] {
+        var seen = Set<Int>()
+        var tables: [[UInt8]] = []
+        for base in stride(from: 0, to: bytes.count, by: Self.packetSize) {
+            let pid = (Int(bytes[base + 1] & 0x1F) << 8) | Int(bytes[base + 2])
+            guard pid != Self.videoPID, pid != Self.audioPID, seen.insert(pid).inserted else { continue }
+            tables.append(Array(bytes[base..<(base + Self.packetSize)]))
+        }
+        return tables
+    }
+
+    /// The same pictures and the same sound, with the sound later in the stream —
+    /// the way a live multiplex carries it, half a second to a second behind the
+    /// picture it belongs to: the audio PES that is shown at `t` comes after the
+    /// first video PES by which the pictures have reached `t + lag`. (`lag` 0 puts
+    /// the sound *ahead* of where the committed file has it, which is a quarter of
+    /// a second behind.) Each PID keeps its own order and continuity counters;
+    /// the tables are kept once, at the head.
+    ///
+    /// - Parameters:
+    ///   - firstAudioPES: only this many audio PES are kept. Sound that never
+    ///     comes is a stream with one, so the demuxer still knows the track.
+    ///   - pictures: the stream ends after this many video PES.
+    func withAudioBehindThePicture(
+        by lag: Double, firstAudioPES: Int? = nil, pictures: Int? = nil
+    ) throws -> TransportStreamFixture {
+        let video = pesUnits(pid: Self.videoPID)
+        var audio = pesUnits(pid: Self.audioPID)
+        if let firstAudioPES { audio = Array(audio.prefix(firstAudioPES)) }
+        let audioTimes = try audio.map { try presentationSeconds(ofPESStartingIn: $0.firstPacket) }
+
+        var merged = tablePackets()
+        var nextAudio = 0
+        var pictureFront = -Double.infinity
+        for unit in video.prefix(pictures ?? video.count) {
+            merged += unit.packets
+            pictureFront = max(pictureFront, try presentationSeconds(ofPESStartingIn: unit.firstPacket))
+            while nextAudio < audio.count, audioTimes[nextAudio] + lag <= pictureFront {
+                merged += audio[nextAudio].packets
+                nextAudio += 1
+            }
+        }
+        return try TransportStreamFixture(bytes: Array(merged.joined()))
+    }
+
     /// The bytes written to a file in the temporary directory, which the caller removes.
     func write() throws -> URL {
         let url = FileManager.default.temporaryDirectory
