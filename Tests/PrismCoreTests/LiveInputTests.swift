@@ -139,6 +139,26 @@ struct LiveInputTests {
         )
     }
 
+    /// A CPU video decoder on parameters that do no more than name a codec and a size: what `avcodec_open2` needs of
+    /// a decoder that finds its headers in the stream, which is each codec this is used with. It is how a codec the
+    /// repository has no stream of (MPEG-2) gets a real, open codec context.
+    private func videoDecoder(codec: AVCodecID, live: LiveTuning?) throws -> SoftwareVideoDecoder {
+        var parameters = avcodec_parameters_alloc()
+        defer { avcodec_parameters_free(&parameters) }
+        let named = try #require(parameters)
+        named.pointee.codec_type = AVMEDIA_TYPE_VIDEO
+        named.pointee.codec_id = codec
+        named.pointee.width = 320
+        named.pointee.height = 240
+        return try SoftwareVideoDecoder(
+            codecpar: named, timeBase: AVRational(num: 1, den: 90_000), allowHardware: false, live: live
+        )
+    }
+
+    private func codecName(_ id: AVCodecID) -> String {
+        avcodec_get_name(id).map { String(cString: $0) } ?? "unknown"
+    }
+
     // MARK: - The options
 
     @Test("The three analysis caps come from the live tuning and only from it")
@@ -709,6 +729,53 @@ struct LiveInputTests {
         #expect(live == film, "the tuning changed what the renderer was given")
         let lowDelayOnly = try pictures(LiveTuning(cpuSliceThreads: 0))
         #expect(lowDelayOnly == film, "low delay alone changed what the renderer was given")
+    }
+
+    @Test("Low-delay decode is asked for H.264 and HEVC and for no other codec: MPEG-2 reads the flag as 'no B-frames'")
+    func testLowDelayDecodeIsOnlyAskedForH264AndHEVC() throws {
+        let live = LiveTuning()
+        #expect(live.lowDelayDecode, "precondition: the measured tuning asks for low delay")
+
+        // The two codecs it is asked for.
+        #expect(SoftwareVideoDecoder.wantsLowDelay(codecID: AV_CODEC_ID_H264, live: live))
+        #expect(SoftwareVideoDecoder.wantsLowDelay(codecID: AV_CODEC_ID_HEVC, live: live))
+
+        // The others the software path decodes: MPEG-2 (and MPEG-1, which libavcodec decodes with the same
+        // code), MPEG-4 part 2, VC-1, VP9, AV1.
+        let others: [AVCodecID] = [
+            AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_MPEG1VIDEO, AV_CODEC_ID_MPEG4, AV_CODEC_ID_VC1,
+            AV_CODEC_ID_VP9, AV_CODEC_ID_AV1,
+        ]
+        for codec in others {
+            #expect(!SoftwareVideoDecoder.wantsLowDelay(codecID: codec, live: live), "\(codecName(codec)) is asked for low delay")
+        }
+
+        // A film (no tuning) asks for it for no codec, the two included.
+        for codec in [AV_CODEC_ID_H264, AV_CODEC_ID_HEVC] + others {
+            #expect(!SoftwareVideoDecoder.wantsLowDelay(codecID: codec, live: nil), "a film asks for low delay for \(codecName(codec))")
+        }
+
+        // The control: the same function with the switch off says no where it said yes.
+        let off = LiveTuning(lowDelayDecode: false)
+        #expect(!SoftwareVideoDecoder.wantsLowDelay(codecID: AV_CODEC_ID_H264, live: off))
+        #expect(!SoftwareVideoDecoder.wantsLowDelay(codecID: AV_CODEC_ID_HEVC, live: off))
+
+        // On the real open context (the decoder's own `avcodec_open2`): H.264 and HEVC with the flag, MPEG-2
+        // without it — and MPEG-2 still on the tuning's slice threads, which are not the codec's business.
+        let h264 = try videoDecoder(codec: AV_CODEC_ID_H264, live: live)
+        defer { h264.close() }
+        let hevc = try videoDecoder(codec: AV_CODEC_ID_HEVC, live: live)
+        defer { hevc.close() }
+        let mpeg2 = try videoDecoder(codec: AV_CODEC_ID_MPEG2VIDEO, live: live)
+        defer { mpeg2.close() }
+        #expect(try #require(h264.contextSettings).lowDelay)
+        #expect(try #require(hevc.contextSettings).lowDelay)
+        let mpeg2Settings = try #require(mpeg2.contextSettings)
+        #expect(!mpeg2Settings.lowDelay)
+        #expect(mpeg2Settings.activeThreadType == FF_THREAD_SLICE)
+        #expect(mpeg2Settings.threadCount == 2)
+        #expect(h264.routeDescription == "h264 → libavcodec (CPU, one conversion copy per frame) [low delay, 2 slice threads]")
+        #expect(mpeg2.routeDescription == "mpeg2video → libavcodec (CPU, one conversion copy per frame) [2 slice threads]")
     }
 
     // MARK: - The whole join

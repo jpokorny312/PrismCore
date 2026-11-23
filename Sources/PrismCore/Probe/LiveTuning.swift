@@ -38,7 +38,11 @@ public struct LiveTuning: Sendable, Equatable {
     /// Decode without the reorder delay (`AV_CODEC_FLAG_LOW_DELAY`), so a
     /// frame comes out when it is decoded and not after the decoder has waited
     /// for a B-frame that may follow. Set on the video decoder's codec
-    /// context on either route, as the probe measured it.
+    /// context on either route, as the probe measured it — for **H.264 and HEVC
+    /// only**: libavcodec's MPEG-2 decoder reads the flag as "this stream has no
+    /// B-frames" and would hand a stream that has them out in decoding order,
+    /// and broadcast MPEG-2 has them. Every other codec keeps its normal output
+    /// delay (`SoftwareVideoDecoder.wantsLowDelay`).
     public var lowDelayDecode: Bool
 
     /// Threads of the **CPU** video decoder, as *slice* threads: frame threads

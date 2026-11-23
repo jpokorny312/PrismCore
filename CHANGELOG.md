@@ -20,15 +20,20 @@ source-compatible.)
 
   - **`LiveTuning`** (`Sendable`, `Equatable`) is one measured combination, not a
     menu: 512 KiB of probe, 0.5 s of analysis and a frame-rate estimate over 3
-    frames (a film keeps 4 MB, 2 s and FFmpeg's own 20), low-delay decode, two
-    *slice* threads on the CPU video decoder (frame threads hold a frame per
-    thread before the first one comes out; the hardware route is not touched),
-    and joining where the stream is (below). `nil` means "not live"; it is not
-    "the default live tuning". On a stream with B-frames whose SPS declares its
-    reorder depth the renderer is given the same pictures in the same order with
-    the tuning as without it (pinned by
-    `lowDelayDecodeKeepsTheOrderAndTheNumberOfThePictures`); what low delay does to
-    a stream that does not declare it is not shown.
+    frames (a film keeps 4 MB, 2 s and FFmpeg's own 20), low-delay decode **for
+    H.264 and HEVC only** (libavcodec's MPEG-2 decoder reads the flag as "this
+    stream has no B-frames" and would hand a stream that has them out in
+    decoding order, and broadcast MPEG-2 has them; that is from its source, not
+    reproduced here - the repository has no MPEG-2 stream - and
+    `testLowDelayDecodeIsOnlyAskedForH264AndHEVC` pins which codecs get the flag,
+    on the open context as well), two *slice* threads on the CPU video decoder
+    (frame threads hold a frame per thread before the first one comes out; the
+    hardware route is not touched), and joining where the stream is (below).
+    `nil` means "not live"; it is not "the default live tuning". On a stream
+    with B-frames whose SPS declares its reorder depth the renderer is given the
+    same pictures in the same order with the tuning as without it (pinned by
+    `lowDelayDecodeKeepsTheOrderAndTheNumberOfThePictures`); what low delay does
+    to a stream that does not declare it is not shown.
   - **A live input that cannot seek is adopted as it is.** `probesize`,
     `analyzeduration` and `fpsprobesize` come from the `LiveTuning` and from
     nowhere else, and when the opened input reports `seekable == 0` the pipeline

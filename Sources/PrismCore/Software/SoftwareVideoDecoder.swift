@@ -184,6 +184,24 @@ final class SoftwareVideoDecoder {
         return parts.isEmpty ? "" : " [\(parts.joined(separator: ", "))]"
     }
 
+    /// Whether a live source's video decoder is opened with
+    /// `AV_CODEC_FLAG_LOW_DELAY`: only for H.264 and HEVC, and only when the
+    /// tuning asks for it. `nil` is a film, which never is.
+    ///
+    /// Not for every codec because the flag is not the same thing in every
+    /// decoder. libavcodec's MPEG-2 decoder takes it as "this stream has no
+    /// B-frames" and then hands out pictures in the order they were decoded, so
+    /// a stream that does have them — broadcast MPEG-2, the German SD channels
+    /// among it — would be shown out of order. That is from libavcodec's
+    /// source, not reproduced here (the repository has no MPEG-2 stream); what
+    /// the tests show is the picture order of an H.264 stream with B-frames. A
+    /// codec this does not name keeps its normal output delay, and the CPU slice
+    /// threads, which hold no frame back, are the tuning's whatever the codec.
+    static func wantsLowDelay(codecID: AVCodecID, live: LiveTuning?) -> Bool {
+        guard let live, live.lowDelayDecode else { return false }
+        return codecID == AV_CODEC_ID_H264 || codecID == AV_CODEC_ID_HEVC
+    }
+
     // MARK: - Lifecycle
 
     /// - Parameters:
@@ -298,13 +316,16 @@ final class SoftwareVideoDecoder {
         context.pointee.thread_count = wantsHardware ? 1 : 0
         if let live {
             // A live start pays every frame of decoder delay in the black
-            // screen of the zap: no reorder delay, and on the CPU slice
-            // threads, which hold no frame back (frame threads hold one per
-            // thread). The hardware route keeps its single thread — the CPU
-            // does no pixel work there — and the CPU reopen after a
-            // VideoToolbox failure comes back through here with
-            // `hardware == false`, so it gets the slice threads too.
-            if live.lowDelayDecode { context.pointee.flags |= AV_CODEC_FLAG_LOW_DELAY }
+            // screen of the zap: no reorder delay (H.264 and HEVC only, see
+            // `wantsLowDelay`), and on the CPU slice threads, which hold no
+            // frame back (frame threads hold one per thread). The hardware
+            // route keeps its single thread — the CPU does no pixel work
+            // there — and the CPU reopen after a VideoToolbox failure comes
+            // back through here with `hardware == false`, so it gets the slice
+            // threads too.
+            if Self.wantsLowDelay(codecID: codecID, live: live) {
+                context.pointee.flags |= AV_CODEC_FLAG_LOW_DELAY
+            }
             if live.cpuSliceThreads > 0, !wantsHardware {
                 context.pointee.thread_type = FF_THREAD_SLICE
                 context.pointee.thread_count = Int32(live.cpuSliceThreads)
