@@ -41,12 +41,18 @@ struct UniversalVideoTests {
         let route: SoftwareVideoDecoder.PixelRoute
         /// What the container says about the pixels (`AVStream.sample_aspect_ratio`).
         let containerAspect: AVRational
+        /// What the bitstream says (`codecpar`, read from the sequence header): the
+        /// pictures' own statement, for the sources where it differs from the container's.
+        let bitstreamAspect: AVRational
         let width: Int
         let height: Int
     }
 
+    /// `passContainerAspect: false` is a host that does not hand the decoder what the
+    /// container says about the pixels, the way it was before there was a parameter for it.
     private func decode(
-        _ name: String, deinterlace: Bool = false, allowHardware: Bool = false, limit: Int = .max
+        _ name: String, deinterlace: Bool = false, allowHardware: Bool = false, limit: Int = .max,
+        passContainerAspect: Bool = true
     ) throws -> Decoded {
         var input: UnsafeMutablePointer<AVFormatContext>?
         try FFmpegError.check(avformat_open_input(&input, try fixture(name).path, nil, nil), "avformat_open_input")
@@ -60,6 +66,7 @@ struct UniversalVideoTests {
         let decoder = try SoftwareVideoDecoder(
             codecpar: stream.pointee.codecpar, timeBase: timeBase,
             averageFrameRate: stream.pointee.avg_frame_rate,
+            sampleAspectRatio: passContainerAspect ? stream.pointee.sample_aspect_ratio : AVRational(num: 0, den: 1),
             allowHardware: allowHardware, deinterlace: deinterlace
         )
         defer { decoder.close() }
@@ -86,6 +93,7 @@ struct UniversalVideoTests {
         return Decoded(
             packetTimes: packetTimes.sorted(), frames: frames, route: decoder.route,
             containerAspect: stream.pointee.sample_aspect_ratio,
+            bitstreamAspect: stream.pointee.codecpar.pointee.sample_aspect_ratio,
             width: Int(stream.pointee.codecpar.pointee.width), height: Int(stream.pointee.codecpar.pointee.height)
         )
     }
@@ -106,7 +114,8 @@ struct UniversalVideoTests {
         named.pointee.width = width
         named.pointee.height = height
         return try SoftwareVideoDecoder(
-            codecpar: named, timeBase: timeBase, allowHardware: false, deinterlace: deinterlace
+            codecpar: named, timeBase: timeBase, sampleAspectRatio: containerAspect,
+            allowHardware: false, deinterlace: deinterlace
         )
     }
 
@@ -222,5 +231,291 @@ struct UniversalVideoTests {
             // A field lasts half a frame (1/50 s), in the same base as the time.
             #expect(CMTimeCompare(CMSampleBufferGetDuration(picture), CMTime(value: 1, timescale: 50)) == 0)
         }
+    }
+
+    // MARK: - The pixel aspect ratio
+
+    /// How wide a pixel is as a picture says it, width : height.
+    private struct Aspect: Equatable, CustomStringConvertible {
+        let horizontal: Int
+        let vertical: Int
+
+        init(_ horizontal: Int, _ vertical: Int) {
+            self.horizontal = horizontal
+            self.vertical = vertical
+        }
+
+        /// A ratio as libavutil spells it, reduced; `nil` for one that says nothing (0:1).
+        init?(reducing ratio: AVRational) {
+            guard ratio.num > 0, ratio.den > 0 else { return nil }
+            var (a, b) = (Int(ratio.num), Int(ratio.den))
+            while b != 0 { (a, b) = (b, a % b) }
+            self.init(Int(ratio.num) / a, Int(ratio.den) / a)
+        }
+
+        /// The dictionary CoreVideo and CoreMedia keep it in.
+        init?(_ property: Any?, horizontalKey: CFString, verticalKey: CFString) {
+            guard let dictionary = property as? [String: Any],
+                  let horizontal = (dictionary[horizontalKey as String] as? NSNumber)?.intValue,
+                  let vertical = (dictionary[verticalKey as String] as? NSNumber)?.intValue
+            else { return nil }
+            self.init(horizontal, vertical)
+        }
+
+        var isSquare: Bool { horizontal == vertical }
+        var description: String { "\(horizontal):\(vertical)" }
+
+        /// What a picture of this many pixels is shown as, wide over high.
+        func displayRatio(width: Int, height: Int) -> Double {
+            Double(width * horizontal) / Double(height * vertical)
+        }
+    }
+
+    /// What the picture's pixel buffer says (`kCVImageBufferPixelAspectRatioKey`), `nil` when it says nothing.
+    private func aspectOfBuffer(_ picture: CMSampleBuffer) -> Aspect? {
+        guard let buffer = CMSampleBufferGetImageBuffer(picture) else { return nil }
+        return Aspect(
+            CVBufferCopyAttachment(buffer, kCVImageBufferPixelAspectRatioKey, nil),
+            horizontalKey: kCVImageBufferPixelAspectRatioHorizontalSpacingKey,
+            verticalKey: kCVImageBufferPixelAspectRatioVerticalSpacingKey
+        )
+    }
+
+    /// What the picture's format description says: the place the display layer reads it from.
+    private func aspectOfDescription(_ picture: CMSampleBuffer) -> Aspect? {
+        guard let description = CMSampleBufferGetFormatDescription(picture) else { return nil }
+        return Aspect(
+            CMFormatDescriptionGetExtension(description, extensionKey: kCMFormatDescriptionExtension_PixelAspectRatio),
+            horizontalKey: kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing,
+            verticalKey: kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing
+        )
+    }
+
+    private func ratio(_ numerator: Int32, _ denominator: Int32) -> AVRational {
+        AVRational(num: numerator, den: denominator)
+    }
+
+    @Test("An anamorphic picture carries its pixel aspect ratio: 720x576 at 64:45 is shown 16:9, on the CPU, on VideoToolbox and through the deinterlacer")
+    func testAnAnamorphicPictureCarriesItsPixelAspectRatio() throws {
+        // The fixture: PAL's 720x576 whose container says 64:45 (a 16:9 programme) and whose
+        // H.264 says nothing of the kind. A decoder that reads the bitstream alone sees square pixels.
+        let anamorphic = try decode("h264_anamorphic.mkv")
+        #expect(anamorphic.width == 720 && anamorphic.height == 576)
+        let wide = Aspect(64, 45)
+        #expect(Aspect(reducing: anamorphic.containerAspect) == wide, "the fixture is not what the test is about: the container says \(anamorphic.containerAspect)")
+        #expect(Aspect(reducing: anamorphic.bitstreamAspect)?.isSquare ?? true, "the bitstream of the fixture says \(anamorphic.bitstreamAspect)")
+        #expect(anamorphic.route == .softwareCopy)
+        #expect(anamorphic.frames.count > 10)
+        for (index, picture) in anamorphic.frames.enumerated() {
+            #expect(aspectOfBuffer(picture) == wide, "picture \(index): its buffer says \(String(describing: aspectOfBuffer(picture)))")
+            #expect(aspectOfDescription(picture) == wide, "picture \(index): its description says \(String(describing: aspectOfDescription(picture)))")
+        }
+        // What that makes of the shape: 16:9, not the 5:4 of 720 by 576.
+        let shown = wide.displayRatio(width: anamorphic.width, height: anamorphic.height)
+        #expect(abs(shown - 16.0 / 9.0) < 0.001, "shown at \(shown)")
+
+        // The counter-proof: the same fixture handed to a decoder that is not told what the
+        // container says carries nothing — it is the container's word that makes the difference,
+        // and the bitstream alone is a square-pixel picture.
+        let unaware = try decode("h264_anamorphic.mkv", passContainerAspect: false)
+        #expect(unaware.frames.count == anamorphic.frames.count)
+        for picture in unaware.frames {
+            #expect(aspectOfBuffer(picture) == nil && aspectOfDescription(picture) == nil)
+        }
+
+        // VideoToolbox, where this machine has it: the zero-copy buffer is the decoder's, and it
+        // is stamped with what the bitstream says — 1:1, here, or nothing. The container's word has to
+        // overwrite that, or the hardware route would show the 5:4 the software route does not.
+        let hardware = try decode("h264_anamorphic.mkv", allowHardware: true)
+        if hardware.route == .videoToolboxZeroCopy {
+            #expect(hardware.frames.count == anamorphic.frames.count)
+            for (index, picture) in hardware.frames.enumerated() {
+                #expect(aspectOfBuffer(picture) == wide, "VideoToolbox picture \(index): its buffer says \(String(describing: aspectOfBuffer(picture)))")
+                #expect(aspectOfDescription(picture) == wide, "VideoToolbox picture \(index): its description says \(String(describing: aspectOfDescription(picture)))")
+            }
+            let untold = try decode("h264_anamorphic.mkv", allowHardware: true, passContainerAspect: false)
+            #expect(untold.route == .videoToolboxZeroCopy)
+            for picture in untold.frames {
+                // Without the container's word VideoToolbox's own statement stands: square.
+                #expect(aspectOfBuffer(picture)?.isSquare ?? true, "VideoToolbox said \(String(describing: aspectOfBuffer(picture))) on its own")
+            }
+        }
+
+        // Through the deinterlacer: a 16:9 PAL picture, interlaced, as a broadcast has it, with the
+        // aspect ratio on the frames (a transport stream says nothing in its container).
+        let decoder = try makeDecoder(timeBase: AVRational(num: 1, den: 25), deinterlace: true)
+        defer { decoder.close() }
+        var pictures: [CMSampleBuffer] = []
+        for tick in 0..<6 {
+            let frame = try Frame(width: 720, height: 576, pts: Int64(tick), duration: 1, sampleAspectRatio: ratio(64, 45), interlaced: true)
+            try decoder.filterAndEmit(frame.pointer) { pictures.append($0) }
+        }
+        try decoder.decode(nil) { pictures.append($0) }
+        #expect(pictures.count >= 10, "6 interlaced frames in: got \(pictures.count) pictures")
+        for (index, picture) in pictures.enumerated() {
+            #expect(aspectOfBuffer(picture) == wide, "deinterlaced picture \(index): its buffer says \(String(describing: aspectOfBuffer(picture)))")
+            #expect(aspectOfDescription(picture) == wide, "deinterlaced picture \(index): its description says \(String(describing: aspectOfDescription(picture)))")
+        }
+    }
+
+    @Test("A square-pixel picture carries no pixel aspect ratio: 1:1 and unknown, for a film, a deinterlaced stream and a frame made by hand")
+    func testASquarePixelPictureCarriesNone() throws {
+        // Real sources, which say 1:1 or nothing: a film, and an interlaced one through bwdif.
+        let film = try decode("h264_aac.mkv")
+        #expect(film.frames.count > 10)
+        #expect(Aspect(reducing: film.containerAspect)?.isSquare ?? true, "the film's container says \(film.containerAspect)")
+        #expect(Aspect(reducing: film.bitstreamAspect)?.isSquare ?? true, "the film's bitstream says \(film.bitstreamAspect)")
+        let interlaced = try decode("h264_interlaced.mkv", deinterlace: true)
+        #expect(interlaced.frames.count > 10)
+        #expect(Aspect(reducing: interlaced.containerAspect)?.isSquare ?? true && Aspect(reducing: interlaced.bitstreamAspect)?.isSquare ?? true)
+        for (index, picture) in (film.frames + interlaced.frames).enumerated() {
+            #expect(aspectOfBuffer(picture) == nil, "picture \(index): its buffer says \(String(describing: aspectOfBuffer(picture)))")
+            #expect(aspectOfDescription(picture) == nil, "picture \(index): its description says \(String(describing: aspectOfDescription(picture)))")
+        }
+
+        // Frames made by hand, in every spelling of "square" and of "nothing": 1:1, 4:4 (not reduced),
+        // 0:1 (libavutil's unknown), 0:0 and a negative one. None may leave a trace; the decoder is the
+        // same one in every case, so that a buffer the pool hands out again shows nothing left over.
+        let decoder = try makeDecoder(timeBase: AVRational(num: 1, den: 25))
+        defer { decoder.close() }
+        for square in [ratio(1, 1), ratio(4, 4), ratio(0, 1), ratio(0, 0), ratio(-1, 1), ratio(1, 0)] {
+            let frame = try Frame(width: 720, height: 576, pts: 0, duration: 1, sampleAspectRatio: square)
+            let picture = try decoder.makeSampleBuffer(from: frame.pointer)
+            #expect(aspectOfBuffer(picture) == nil, "a frame that says \(square.num):\(square.den) carries \(String(describing: aspectOfBuffer(picture)))")
+            #expect(aspectOfDescription(picture) == nil, "a frame that says \(square.num):\(square.den) has a description that says \(String(describing: aspectOfDescription(picture)))")
+        }
+
+        // VideoToolbox, where this machine has it: a square film comes out as VideoToolbox made it —
+        // 1:1 or nothing, and never a shape the film does not have.
+        let hardware = try decode("h264_aac.mkv", allowHardware: true)
+        if hardware.route == .videoToolboxZeroCopy {
+            for picture in hardware.frames {
+                #expect(aspectOfBuffer(picture)?.isSquare ?? true, "VideoToolbox picture's buffer: \(String(describing: aspectOfBuffer(picture)))")
+                #expect(aspectOfDescription(picture)?.isSquare ?? true, "VideoToolbox picture's description: \(String(describing: aspectOfDescription(picture)))")
+            }
+        }
+
+        // The counter-proof: a picture that is not square DOES show in these very readers — so that
+        // "nothing" above is the picture's and not a reader that can see nothing.
+        let wide = try Frame(width: 720, height: 576, pts: 0, duration: 1, sampleAspectRatio: ratio(64, 45))
+        let anamorphic = try decoder.makeSampleBuffer(from: wide.pointer)
+        #expect(aspectOfBuffer(anamorphic) == Aspect(64, 45) && aspectOfDescription(anamorphic) == Aspect(64, 45))
+    }
+
+    @Test("The pixel aspect ratio follows a change inside the stream, 4:3 to 16:9 and back, and a stream that does not change keeps one")
+    func testTheAspectFollowsAChangeInsideTheStream() throws {
+        // A channel that switches between a 4:3 programme and a 16:9 one in the frame of PAL, and then
+        // to a picture that says nothing: 16:15 for four frames, 64:45 for four, 16:15 again, then 1:1.
+        let steps: [(ratio: AVRational, aspect: Aspect?)] = [
+            (ratio(16, 15), Aspect(16, 15)), (ratio(64, 45), Aspect(64, 45)),
+            (ratio(16, 15), Aspect(16, 15)), (ratio(1, 1), nil),
+        ]
+        let decoder = try makeDecoder(timeBase: AVRational(num: 1, den: 25))
+        defer { decoder.close() }
+        var pictures: [(picture: CMSampleBuffer, expected: Aspect?)] = []
+        var tick: Int64 = 0
+        for step in steps {
+            for _ in 0..<4 {
+                let frame = try Frame(width: 720, height: 576, pts: tick, duration: 1, sampleAspectRatio: step.ratio)
+                pictures.append((try decoder.makeSampleBuffer(from: frame.pointer), step.aspect))
+                tick += 1
+            }
+        }
+        for (index, entry) in pictures.enumerated() {
+            #expect(aspectOfBuffer(entry.picture) == entry.expected, "picture \(index): its buffer says \(String(describing: aspectOfBuffer(entry.picture))), the stream says \(String(describing: entry.expected))")
+            // The description is what the display layer reads: it must have changed with the buffer,
+            // and not stayed what the first picture made it.
+            #expect(aspectOfDescription(entry.picture) == entry.expected, "picture \(index): its description says \(String(describing: aspectOfDescription(entry.picture))), the stream says \(String(describing: entry.expected))")
+        }
+
+        // The counter-proof: a stream that does not change keeps what it has. One description for
+        // all of its pictures — made once — and the same aspect on each.
+        let steady = try makeDecoder(timeBase: AVRational(num: 1, den: 25))
+        defer { steady.close() }
+        var steadyPictures: [CMSampleBuffer] = []
+        for tick in 0..<8 {
+            let frame = try Frame(width: 720, height: 576, pts: Int64(tick), duration: 1, sampleAspectRatio: ratio(64, 45))
+            steadyPictures.append(try steady.makeSampleBuffer(from: frame.pointer))
+        }
+        let first = try #require(CMSampleBufferGetFormatDescription(steadyPictures[0]))
+        for picture in steadyPictures {
+            #expect(aspectOfBuffer(picture) == Aspect(64, 45))
+            #expect(CMSampleBufferGetFormatDescription(picture) === first, "an unchanged stream must keep its format description")
+        }
+        // …and a change is a new one: the picture after the 4:3 stretch has another.
+        let before = try #require(CMSampleBufferGetFormatDescription(pictures[0].picture))
+        let after = try #require(CMSampleBufferGetFormatDescription(pictures[4].picture))
+        #expect(before !== after)
+
+        // The pictures need not be alive when the next one comes: a buffer the pool hands out again
+        // must not still carry the aspect ratio of the picture it was before. 16:9 first, then a
+        // square picture, each let go of before the next is made.
+        let recycling = try makeDecoder(timeBase: AVRational(num: 1, den: 25))
+        defer { recycling.close() }
+        var seen: [Aspect?] = []
+        var buffers: [UnsafeMutableRawPointer] = []
+        for (index, shape) in [ratio(64, 45), ratio(1, 1), ratio(16, 15), ratio(0, 1), ratio(64, 45), ratio(1, 1)].enumerated() {
+            let frame = try Frame(width: 720, height: 576, pts: Int64(index), duration: 1, sampleAspectRatio: shape)
+            let picture = try recycling.makeSampleBuffer(from: frame.pointer)
+            seen.append(aspectOfBuffer(picture))
+            if let buffer = CMSampleBufferGetImageBuffer(picture) { buffers.append(Unmanaged.passUnretained(buffer).toOpaque()) }
+        }
+        #expect(seen == [Aspect(64, 45), nil, Aspect(16, 15), nil, Aspect(64, 45), nil], "\(seen)")
+        // The precondition of that: the pool really did hand the same buffer out again — measured: one
+        // buffer for all six — or "nothing is left over" would be true of six fresh buffers.
+        #expect(Set(buffers).count < buffers.count, "the pool gave out \(Set(buffers).count) buffers for \(buffers.count) pictures: nothing was recycled")
+
+        // The change through the deinterlacer too: two pictures come out of each frame, each with
+        // the aspect ratio of the frame it was made from — the first stretch 16:15, then 64:45.
+        let deinterlacing = try makeDecoder(timeBase: AVRational(num: 1, den: 25), deinterlace: true)
+        defer { deinterlacing.close() }
+        var fields: [Aspect?] = []
+        for tick in 0..<8 {
+            let shape = tick < 4 ? ratio(16, 15) : ratio(64, 45)
+            let frame = try Frame(width: 720, height: 576, pts: Int64(tick), duration: 1, sampleAspectRatio: shape, interlaced: true)
+            try deinterlacing.filterAndEmit(frame.pointer) { fields.append(aspectOfBuffer($0)) }
+        }
+        try deinterlacing.decode(nil) { fields.append(aspectOfBuffer($0)) }
+        #expect(fields.count >= 14 && fields.count <= 16, "8 frames in, 2 pictures each: got \(fields.count)")
+        let narrow = fields.prefix { $0 == Aspect(16, 15) }.count
+        #expect(narrow >= 6 && narrow <= 8, "the first stretch is 4 frames of 2 pictures: \(fields)")
+        #expect(fields.dropFirst(narrow).allSatisfy { $0 == Aspect(64, 45) }, "after the change every picture is 16:9: \(fields)")
+    }
+
+    @Test("The container's word about the pixels comes first, the frame's second; a container that says 1:1 has spoken")
+    func testTheContainerSaysFirstAndTheFrameWhenTheContainerDoesNot() throws {
+        // The rule as a table: (container, frame) → what the picture carries.
+        let table: [(container: AVRational, frame: AVRational, carries: Aspect?)] = [
+            (ratio(64, 45), ratio(1, 1), Aspect(64, 45)),    // an anamorphic Matroska whose H.264 says square
+            (ratio(64, 45), ratio(16, 15), Aspect(64, 45)),  // both speak: the container's
+            (ratio(1024, 720), ratio(1, 1), Aspect(64, 45)), // reduced
+            (ratio(0, 1), ratio(16, 15), Aspect(16, 15)),    // a transport stream: the container says nothing
+            (ratio(0, 1), ratio(0, 1), nil),                 // nobody says
+            (ratio(1, 1), ratio(16, 15), nil),               // the container says square, and that is its word
+            (ratio(3, 3), ratio(16, 15), nil),
+            (ratio(-1, 1), ratio(16, 15), Aspect(16, 15)),   // not a ratio: it said nothing
+            (ratio(1, 0), ratio(16, 15), Aspect(16, 15)),
+            (ratio(0, 1), ratio(1, 1), nil),
+            (ratio(0, 1), ratio(32, 30), Aspect(16, 15)),    // reduced
+        ]
+        for row in table {
+            let carried = SoftwareVideoDecoder.nonSquarePixelAspect(container: row.container, frame: row.frame)
+            #expect(
+                carried.map { Aspect($0.horizontal, $0.vertical) } == row.carries,
+                "container \(row.container.num):\(row.container.den), frame \(row.frame.num):\(row.frame.den) → \(String(describing: carried))"
+            )
+        }
+
+        // …and the same through the decoder, on a picture: the table's rows are the rule, this
+        // is the rule being applied to what is shown.
+        let decoder = try makeDecoder(timeBase: AVRational(num: 1, den: 25), containerAspect: ratio(64, 45))
+        defer { decoder.close() }
+        let frame = try Frame(width: 720, height: 576, pts: 0, duration: 1, sampleAspectRatio: ratio(1, 1))
+        let picture = try decoder.makeSampleBuffer(from: frame.pointer)
+        #expect(aspectOfBuffer(picture) == Aspect(64, 45))
+        let square = try makeDecoder(timeBase: AVRational(num: 1, den: 25), containerAspect: ratio(1, 1))
+        defer { square.close() }
+        let squeezed = try Frame(width: 720, height: 576, pts: 0, duration: 1, sampleAspectRatio: ratio(16, 15))
+        #expect(aspectOfBuffer(try square.makeSampleBuffer(from: squeezed.pointer)) == nil)
     }
 }

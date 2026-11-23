@@ -97,6 +97,11 @@ final class SoftwareVideoDecoder {
     private let codecID: AVCodecID
     private let codecName: String
     private let timeBase: AVRational
+    /// What the container says about the shape of a pixel
+    /// (`AVStream.sample_aspect_ratio`: Matroska's display size, MP4's `pasp`);
+    /// 0:1 when it says nothing. It outranks the bitstream's own statement
+    /// (`nonSquarePixelAspect`).
+    private let containerAspectRatio: AVRational
     /// Fallback frame duration for containers that don't stamp one (MPEG-2 in
     /// TS, most VC-1). The display layer tolerates an invalid duration, but the
     /// synchronizer's stall detection reads better with a real one.
@@ -258,6 +263,10 @@ final class SoftwareVideoDecoder {
     ///     in it and `CMTime`s are produced on it.
     ///   - averageFrameRate: `AVStream.avg_frame_rate`, used only for the
     ///     fallback frame duration.
+    ///   - sampleAspectRatio: `AVStream.sample_aspect_ratio`, what the container
+    ///     says about the shape of a pixel (0:1 when it says nothing). It wins
+    ///     over what a frame says, the order `av_guess_sample_aspect_ratio` uses:
+    ///     a Matroska file re-stamped to 16:9 holds a stream that still says 1:1.
     ///   - allowHardware: false forces the CPU path (tests, and a host that
     ///     wants deterministic pixel output).
     ///   - deinterlace: run decoded frames through `bwdif` (field-rate, so an
@@ -270,6 +279,7 @@ final class SoftwareVideoDecoder {
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
         averageFrameRate: AVRational = AVRational(num: 0, den: 1),
+        sampleAspectRatio: AVRational = AVRational(num: 0, den: 1),
         allowHardware: Bool = true,
         deinterlace: Bool = false,
         live: LiveTuning? = nil
@@ -278,6 +288,7 @@ final class SoftwareVideoDecoder {
         self.codecID = codecpar.pointee.codec_id
         self.codecName = avcodec_get_name(codecID).map { String(cString: $0) } ?? "unknown"
         self.timeBase = timeBase
+        self.containerAspectRatio = sampleAspectRatio
         self.wantsDeinterlace = deinterlace
         // Deinterlacing only forfeits hardware decode when the deinterlacer
         // itself is CPU-only. With the VideoToolbox filter available there is
@@ -754,6 +765,9 @@ final class SoftwareVideoDecoder {
         from frame: UnsafeMutablePointer<AVFrame>, stampedIn frameTimeBase: AVRational? = nil
     ) throws -> CMSampleBuffer {
         let pixelBuffer = try pixelBuffer(for: frame)
+        // Before the format description is looked at: the description takes the
+        // aspect ratio from the buffer, and is rebuilt when it stops matching.
+        attachPixelAspectRatio(to: pixelBuffer, of: frame)
 
         if formatDescription == nil
             || !CMVideoFormatDescriptionMatchesImageBuffer(formatDescription!, imageBuffer: pixelBuffer) {
@@ -801,6 +815,67 @@ final class SoftwareVideoDecoder {
             throw Failure.sampleBufferCreationFailed(status)
         }
         return sampleBuffer
+    }
+
+    // MARK: - Pixel aspect ratio
+
+    /// Says how wide a pixel is, to whoever shows the picture. A decoded picture
+    /// is an array of pixels and nothing more; PAL's 720×576 is 4:3 or 16:9 only
+    /// because the stream says its pixels are 16:15 or 64:45 as wide as they are
+    /// tall, and a picture that does not carry that is shown at 5:4, whatever
+    /// the programme is — a 16:9 one squeezed in from the sides.
+    ///
+    /// Only a picture whose pixels are *not* square carries it. A square-pixel
+    /// source (nearly every film) gets nothing attached, which is what it was
+    /// shown with before this existed, and so does one whose shape nothing says.
+    /// A change inside the stream (a channel that switches between 4:3 and 16:9)
+    /// is followed picture by picture: the format description is made from the
+    /// buffer and `makeSampleBuffer` rebuilds it when it stops matching.
+    ///
+    /// The VideoToolbox route needs the same, and not only because the buffer is
+    /// not ours: VideoToolbox stamps its pictures with what the bitstream says,
+    /// which is 1:1 for a stream that leaves the shape to its container, so an
+    /// anamorphic Matroska must overwrite it. A square picture on that route is
+    /// left as VideoToolbox made it.
+    private func attachPixelAspectRatio(
+        to pixelBuffer: CVPixelBuffer, of frame: UnsafeMutablePointer<AVFrame>
+    ) {
+        guard let aspect = Self.nonSquarePixelAspect(
+            container: containerAspectRatio, frame: frame.pointee.sample_aspect_ratio
+        ) else { return }
+        let spacing: [String: Int] = [
+            kCVImageBufferPixelAspectRatioHorizontalSpacingKey as String: aspect.horizontal,
+            kCVImageBufferPixelAspectRatioVerticalSpacingKey as String: aspect.vertical,
+        ]
+        CVBufferSetAttachment(
+            pixelBuffer, kCVImageBufferPixelAspectRatioKey, spacing as CFDictionary, .shouldPropagate
+        )
+    }
+
+    /// The aspect ratio of a pixel (width : height, reduced) when it is not
+    /// square, or `nil` when it is square or nothing says.
+    ///
+    /// The container's word comes first and the frame's is the fallback, the order
+    /// `av_guess_sample_aspect_ratio` and `SourceProbe` use. Both sides are
+    /// needed: a Matroska or MP4 carries the shape in the container and its
+    /// H.264 usually says 1:1 or nothing, while a transport stream carries none
+    /// in the container and says it in every picture's sequence header — where it
+    /// changes with the programme. A container that says 1:1 has spoken: the frame
+    /// is not asked then. Unknown is a numerator or denominator that is not
+    /// positive (libavutil's 0:1).
+    static func nonSquarePixelAspect(
+        container: AVRational, frame: AVRational
+    ) -> (horizontal: Int, vertical: Int)? {
+        for candidate in [container, frame] where candidate.num > 0 && candidate.den > 0 {
+            var numerator = Int(candidate.num)
+            var denominator = Int(candidate.den)
+            var (a, b) = (numerator, denominator)
+            while b != 0 { (a, b) = (b, a % b) }
+            numerator /= a
+            denominator /= a
+            return numerator == denominator ? nil : (numerator, denominator)
+        }
+        return nil
     }
 
     /// `ticks` of `base` as a `CMTime`: the time base straight into the `CMTime`

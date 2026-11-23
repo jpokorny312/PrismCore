@@ -381,6 +381,59 @@ source-compatible.)
 
 ### Fixed
 
+- **A picture whose pixels are not square carries the shape of its pixel.**
+  `SoftwareVideoDecoder` made each `CMSampleBuffer` from a bare `CVPixelBuffer`
+  and said nothing about the pixel aspect ratio, so PAL's 720x576 - 16:9 with
+  pixels of 64:45, or 4:3 with 16:15 - was shown at the 5:4 of its pixel count
+  whatever the programme is. `makeSampleBuffer` now attaches
+  `kCVImageBufferPixelAspectRatioKey` (horizontal and vertical spacing, reduced)
+  to the buffer; the format description takes it from there
+  (`kCMFormatDescriptionExtension_PixelAspectRatio`, which is where the display
+  layer reads it) and is rebuilt when it stops matching, so a channel that
+  switches between 4:3 and 16:9 inside the stream is followed picture by picture,
+  and a stream that does not change keeps the one description it has. There is no
+  switch for it: it is right for a film as much as for a channel.
+
+  Where the shape comes from: the container's word first
+  (`AVStream.sample_aspect_ratio`, Matroska's display size or MP4's `pasp`, new
+  `sampleAspectRatio:` parameter that `SoftwarePlaybackPipeline` fills from the
+  stream), the frame's own second - the order `av_guess_sample_aspect_ratio` and
+  `SourceProbe` use. Both are needed. `h264_anamorphic.mkv` is 720x576 with 64:45
+  in its container and 1:1 in its H.264, so reading the frames alone would have
+  changed nothing for it; a transport stream says nothing in its container and
+  says it in every sequence header, where it changes with the programme. A
+  container that says 1:1 has spoken, and the frame is not asked. Not a ratio
+  (0:1, a zero or negative part) says nothing.
+
+  Who it concerns: a source with non-square pixels that plays on the software
+  path - standard-definition broadcast and DVD-derived files above all. Who it
+  does not: a source with square pixels (1:1 in any spelling) or one that says
+  nothing, which gets nothing attached and is the picture it was, buffer and
+  description; the remux path (`FMP4SegmentWriter` already writes the ratio into
+  the stream it makes); AVPlayer. On the VideoToolbox route the buffer is the
+  decoder's own and VideoToolbox stamps it with what the bitstream says - measured
+  on this Mac: 1:1 for both fixtures - so an anamorphic container's word
+  overwrites that, and a square picture is left exactly as VideoToolbox made it.
+  Pinned by `testAnAnamorphicPictureCarriesItsPixelAspectRatio` (the fixture on
+  the CPU route, on VideoToolbox and through the deinterlacer, and the same
+  fixture without the container's word carrying nothing),
+  `testASquarePixelPictureCarriesNone`, `testTheAspectFollowsAChangeInsideTheStream`
+  (4:3, 16:9, 4:3, square; in the same test a buffer the pool hands out again
+  carrying nothing from its last picture, and the change through the
+  deinterlacer) and `testTheContainerSaysFirstAndTheFrameWhenTheContainerDoesNot`.
+
+  *What is not shown.* Nothing here ran on a device or through an
+  `AVSampleBufferDisplayLayer`: what is read is the buffer's attachment and the
+  description's extension, which is what the layer reads. The VideoToolbox proofs
+  ran on this Mac's VideoToolbox and are skipped on a machine that has none.
+  `yadif_videotoolbox` frames are not covered (the build does not carry it). A
+  VideoToolbox picture whose container says 1:1 while its bitstream says a
+  non-square ratio keeps VideoToolbox's own statement; the CPU route would show it
+  square. A stream that says its ratio in the bitstream alone (a transport stream)
+  is attached from its frames on the VideoToolbox route too; no fixture is such a
+  stream, so that is the code's reading and not a run - the CPU route and the
+  deinterlacer are the ones shown with frames that carry it.
+
 - **A deinterlaced picture is shown at its own time, not at twice it.** `bwdif`
   and `yadif` in field mode put out two pictures for each one they take, and to
   make room for the second they halve the time base of their output and double

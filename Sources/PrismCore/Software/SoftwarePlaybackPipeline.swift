@@ -1396,6 +1396,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     codecpar: stream.pointee.codecpar,
                     timeBase: stream.pointee.time_base,
                     averageFrameRate: stream.pointee.avg_frame_rate,
+                    sampleAspectRatio: stream.pointee.sample_aspect_ratio,
                     allowHardware: allowHardwareDecode,
                     deinterlace: declaredInterlaced,
                     live: live
