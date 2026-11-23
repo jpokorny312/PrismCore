@@ -458,9 +458,9 @@ source-compatible.)
   on this Mac: 1:1 for both fixtures - so an anamorphic container's word
   overwrites that, and a square picture is left exactly as VideoToolbox made it.
   Pinned by `testAnAnamorphicPictureCarriesItsPixelAspectRatio` (the fixture on
-  the CPU route, on VideoToolbox and through the deinterlacer, and the same
-  fixture without the container's word carrying nothing),
-  `testASquarePixelPictureCarriesNone`, `testTheAspectFollowsAChangeInsideTheStream`
+  the CPU route, through the pipeline's renderer, on VideoToolbox and through the
+  deinterlacer, and the same fixture without the container's word carrying
+  nothing), `testASquarePixelPictureCarriesNone`, `testTheAspectFollowsAChangeInsideTheStream`
   (4:3, 16:9, 4:3, square; in the same test a buffer the pool hands out again
   carrying nothing from its last picture, and the change through the
   deinterlacer) and `testTheContainerSaysFirstAndTheFrameWhenTheContainerDoesNot`.

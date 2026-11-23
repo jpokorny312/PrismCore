@@ -356,6 +356,29 @@ struct UniversalVideoTests {
             #expect(aspectOfBuffer(picture) == wide, "deinterlaced picture \(index): its buffer says \(String(describing: aspectOfBuffer(picture)))")
             #expect(aspectOfDescription(picture) == wide, "deinterlaced picture \(index): its description says \(String(describing: aspectOfDescription(picture)))")
         }
+
+        // Through the pipeline, which is what hands the decoder the container's word: the pictures its
+        // video renderer is given are 16:9 too.
+        let rendered = try picturesRendered(of: "h264_anamorphic.mkv")
+        #expect(!rendered.isEmpty, "the pipeline gave its renderer no picture")
+        for (index, picture) in rendered.enumerated() {
+            #expect(aspectOfBuffer(picture) == wide, "rendered picture \(index): its buffer says \(String(describing: aspectOfBuffer(picture)))")
+            #expect(aspectOfDescription(picture) == wide, "rendered picture \(index): its description says \(String(describing: aspectOfDescription(picture)))")
+        }
+    }
+
+    /// What a pipeline on the CPU route gives its video renderer for a fixture, once it has loaded it and
+    /// read as far as it reads before anything plays.
+    private func picturesRendered(of name: String) throws -> [CMSampleBuffer] {
+        let video = RecordingVideoSink()
+        let pipeline = SoftwarePlaybackPipeline(
+            videoSink: video, audioSink: RecordingAudioSink(), timeline: RecordingTimeline(),
+            allowHardwareDecode: false
+        )
+        try pipeline.load(url: try fixture(name))
+        defer { pipeline.stop() }
+        pipeline.waitForFeedQueue()
+        return video.enqueued
     }
 
     @Test("A square-pixel picture carries no pixel aspect ratio: 1:1 and unknown, for a film, a deinterlaced stream and a frame made by hand")
@@ -393,6 +416,13 @@ struct UniversalVideoTests {
                 #expect(aspectOfBuffer(picture)?.isSquare ?? true, "VideoToolbox picture's buffer: \(String(describing: aspectOfBuffer(picture)))")
                 #expect(aspectOfDescription(picture)?.isSquare ?? true, "VideoToolbox picture's description: \(String(describing: aspectOfDescription(picture)))")
             }
+        }
+
+        // …and what the pipeline gives its renderer for a square film: nothing either.
+        let rendered = try picturesRendered(of: "h264_aac.mkv")
+        #expect(!rendered.isEmpty, "the pipeline gave its renderer no picture")
+        for picture in rendered {
+            #expect(aspectOfBuffer(picture) == nil && aspectOfDescription(picture) == nil)
         }
 
         // The counter-proof: a picture that is not square DOES show in these very readers — so that
