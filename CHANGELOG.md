@@ -24,7 +24,11 @@ source-compatible.)
     *slice* threads on the CPU video decoder (frame threads hold a frame per
     thread before the first one comes out; the hardware route is not touched),
     and joining where the stream is (below). `nil` means "not live"; it is not
-    "the default live tuning".
+    "the default live tuning". On a stream with B-frames whose SPS declares its
+    reorder depth the renderer is given the same pictures in the same order with
+    the tuning as without it (pinned by
+    `lowDelayDecodeKeepsTheOrderAndTheNumberOfThePictures`); what low delay does to
+    a stream that does not declare it is not shown.
   - **A live input that cannot seek is adopted as it is.** `probesize`,
     `analyzeduration` and `fpsprobesize` come from the `LiveTuning` and from
     nowhere else, and when the opened input reports `seekable == 0` the pipeline

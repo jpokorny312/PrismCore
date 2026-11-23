@@ -663,6 +663,54 @@ struct LiveInputTests {
         }
     }
 
+    @Test("Low-delay decode gives the renderer the same pictures in the same order on a stream with B-frames")
+    func lowDelayDecodeKeepsTheOrderAndTheNumberOfThePictures() throws {
+        let url = try fixture("h264_ac3_30s.ts")
+
+        // The precondition: this stream IS reordered (a picture is shown after one that is decoded after it:
+        // its PTS differs from its DTS), so a decoder told to output without waiting for a B-frame has
+        // something to get wrong — in a stream without them the check below would pass for any setting.
+        //
+        // What this does NOT show: the fixture's SPS declares its reorder depth (VUI bitstream_restriction,
+        // max_num_reorder_frames = 2), so libavcodec knows it whatever the low-delay flag says — forcing
+        // `has_b_frames = 0` in the decoder changes nothing here (tried: this test stays green). What low
+        // delay does to a stream that does NOT declare it, the usual broadcast encoder, is for a device run.
+        let probed = try SourceProbe.open(url: url)
+        let reordered = try withExtendedLifetime(probed) { () throws -> Int in
+            let context = try #require(probed.peekContextForTesting())
+            let video = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+            var packet = av_packet_alloc()
+            defer { av_packet_free(&packet) }
+            var count = 0
+            while av_read_frame(context, packet) >= 0 {
+                defer { av_packet_unref(packet) }
+                if packet!.pointee.stream_index == video, packet!.pointee.pts != packet!.pointee.dts { count += 1 }
+            }
+            return count
+        }
+        try #require(reordered > 100, "the fixture is meant to have B-frames")
+
+        func pictures(_ live: LiveTuning?) throws -> [Double] {
+            let rig = makeRig(live: live)
+            try rig.pipeline.load(url: url)
+            defer { rig.pipeline.stop() }
+            playToTheEnd(rig)
+            #expect(rig.pipeline.state != .failed, "\(String(describing: rig.pipeline.failureError))")
+            #expect(rig.timeline.pendingBoundary != nil, "the stream did not play to its end")
+            return rig.video.enqueued.map { CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp($0)) }
+        }
+        let film = try pictures(nil)
+        // 24 fps, 30 s: every picture of the stream, in presentation order.
+        #expect(film.count == 720)
+        #expect(zip(film, film.dropFirst()).allSatisfy { $0 < $1 }, "the film's pictures are not in order")
+
+        // The same stream under the whole tuning, and under low delay alone (no slice threads).
+        let live = try pictures(LiveTuning())
+        #expect(live == film, "the tuning changed what the renderer was given")
+        let lowDelayOnly = try pictures(LiveTuning(cpuSliceThreads: 0))
+        #expect(lowDelayOnly == film, "low delay alone changed what the renderer was given")
+    }
+
     // MARK: - The whole join
 
     @Test("A channel joined mid-GOP and mid-frame starts at its first keyframe through the relay")
