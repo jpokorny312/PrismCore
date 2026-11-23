@@ -161,7 +161,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         var maxSeekDiscardSeconds = 2.0
     }
 
-    /// Called on the feed queue whenever `state` changes. Set before `load`.
+    /// Called whenever `state` changes. Set before `load`. On the feed queue,
+    /// with one exception: the two changes a **live** source's `play()` and
+    /// `pause()` make (`.playing`, `.paused`) are reported on the thread of the
+    /// call that made them, after the pipeline's locks are let go, because a live
+    /// `play()` does not wait for the feed queue (`playLive`). So a `stop()` on
+    /// another thread can overtake such a report: a `.playing` can arrive after
+    /// the `.idle` that `stop()` reported, while `state` itself already says
+    /// `.idle`; a host that must not act on it reads `state` (or keeps a
+    /// generation of its own) when the call arrives. `stop()` does not clear
+    /// this closure: one that holds the host strongly makes a cycle until the
+    /// host lets go of the pipeline - capture the host weakly.
     public var onStateChange: (@Sendable (State) -> Void)?
 
     /// The moments of a live start (`LiveEvent`), for the host's log and its
@@ -178,6 +188,14 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// the gate's): it may read `state`, `pendingVideoBytes` and the rest. It
     /// must not call `stop()` or the synchronous `load` (it may be running on the
     /// feed queue).
+    ///
+    /// **After `stop()`.** A `stop()` on another thread can overtake the report
+    /// of what a live `play()` or the gate's timer did a moment before: the gate
+    /// decides under its lock and the event goes out after it, so a
+    /// `clockStarted` can still arrive after `stop()` has returned. The clock and
+    /// `state` are right; only the report is late. A host that must not act on it
+    /// (a player that tells its screen) drops it by a generation of its own.
+    /// `stop()` does not clear this closure either (see `onStateChange`).
     public var onLiveEvent: (@Sendable (LiveEvent) -> Void)?
 
     public var state: State {

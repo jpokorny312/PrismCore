@@ -713,8 +713,8 @@ What the tuning changes, and only with `live != nil`:
   dropped, for at most 64 packets. After that an error is an error, as for a film.
 - **Low-delay decode for H.264 and HEVC only** (libavcodec's MPEG-2 decoder reads the
   flag as "no B-frames" and would hand broadcast MPEG-2 out in decoding order), slice
-  threads on the CPU route, a feed loop that sleeps 5 ms instead of spinning when both
-  queues are full, and 14 pictures queued for the display layer instead of 6.
+  threads on the CPU route, a feed loop that sleeps 5 ms instead of spinning when it has
+  nothing to read, and 14 pictures queued for the display layer instead of 6.
 - **A start gate.** A live multiplex carries a channel's audio 0.5 to 1 s later than the
   picture of the same timestamp, so a clock started at the first picture would find the
   first audio already in its past. The clock starts once, at the first picture's time,
@@ -734,6 +734,12 @@ What a host must know:
   are lifted during a hold: the host's guard reads `pendingVideoBytes` and
   `decodedFootprint`.
 - `play()` and `pause()` of a live source during `load` are lost, not queued.
+- `onLiveEvent` can run on any thread, and so can `onStateChange` for the two changes a
+  live `play()` and `pause()` make (they are reported on the caller's thread, not the feed
+  queue). A `stop()` on another thread can overtake such a report: a late `clockStarted`,
+  or a `.playing` after the `.idle`, can still arrive while `state` already says `.idle`
+  and the clock stands. A host that must not act on it drops it by a generation of its
+  own. `stop()` does not clear the closures: capture the host weakly.
 - A live source cannot go back. The one seek there is, is a renderer's recovery
   re-feeding the renderers from where the reader is.
 - Some events are absent by design in some cases, and the absence is then the signal: a
