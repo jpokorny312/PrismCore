@@ -324,7 +324,9 @@ checked` entry points, `package` access so the test target and the fuzzer
 executable share them. A target checks *wrong-answer* invariants, not just
 crashes: rewrite round-trips, normalize idempotence, splice re-locatability,
 WebVTT safety. New parser → new target + seed in `FuzzSeeds.corpus`, and the
-`seedsAreAccepted` test must prove the seed reaches the deep path.
+`seedsAreAccepted` test must prove the seed reaches the deep path. The H.264
+SPS reader (`H264SPS`) and the Annex B scan under it (`AnnexBScan`) have the
+`h264-sps` target.
 
 Three ways to run it:
 
