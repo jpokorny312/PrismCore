@@ -168,6 +168,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         /// How much content a seek may decode-and-discard before it gives up
         /// on landing at the target and shows from the keyframe instead.
         var maxSeekDiscardSeconds = 2.0
+        /// **Live only.** The compressed picture packets the feed loop may set
+        /// aside, in bytes and in seconds of picture, once the decoded queue above
+        /// is full, so that it can go on reading for the sound
+        /// (`DeferredVideoQueue`). A film never uses it. `DeferredVideoQueue.Settings.off`
+        /// is the loop without it: a full picture queue stops the reader.
+        var deferredVideo = DeferredVideoQueue.Settings()
     }
 
     /// Called whenever `state` changes. Set before `load`. On the feed queue,
@@ -507,6 +513,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// What the newest queued picture cost, for the pool floor of
     /// `decodedFootprint`. Live only.
     private var lastVideoFrameBytes = 0
+    /// Live only: picture packets that were read while the decoded queue above was
+    /// full and are kept compressed, in order, until it has room again, so that the
+    /// reader can go on to the sound behind them (`DeferredVideoQueue`, which says
+    /// what it promises). Feed-queue state. **Empty for a film, always**: a film's
+    /// feed loop neither reads nor writes it.
+    private var deferredVideo: DeferredVideoQueue
+    /// Live only: whether the last pass of the feed loop found the clock held by
+    /// the start gate - what decides which cap a picture packet is set aside at
+    /// (`decodedQueueIsFull`). Feed-queue state, written by `pump()` alone.
+    private var clockIsHeld = false
     private var pendingAudio: [CMSampleBuffer] = []
     /// Set while the system reports memory pressure: the pending window
     /// shrinks to the minimum that still decouples the renderers, and the
@@ -616,6 +632,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         self.videoDepthSetting = live.map { max(1, $0.videoDepth) } ?? pacing.videoDepth
         self.startGate = live.map { LiveStartGate(tuning: $0.gate) }
         self.heldPictures = live == nil ? nil : HeldPictureGauge()
+        // A film's queue is the switched-off one, and its feed loop never asks it anything.
+        self.deferredVideo = DeferredVideoQueue(live == nil ? .off : pacing.deferredVideo)
         self.videoSink = videoSink
         self.audioSink = audioSink
         self.timeline = timeline
@@ -1302,6 +1320,20 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
          (startGate?.acquisitions ?? 0) + (heldPictures?.acquisitions ?? 0))
     }
 
+    /// The compressed picture packets set aside right now, counted on the feed
+    /// queue: how many, how many bytes, and the stream time they span in seconds.
+    /// Always `(0, 0, 0)` for a film. For tests.
+    var deferredVideoForTesting: (count: Int, bytes: Int, spanSeconds: Double) {
+        feedQueue.sync { (deferredVideo.count, deferredVideo.bytes, deferredVideo.spanSeconds) }
+    }
+
+    /// Say that the system reports memory pressure (or no longer does), the way the
+    /// memory-pressure source does on the feed queue - without the pool flush, and
+    /// without a pump pass; the next renderer request makes one. For tests.
+    func setMemoryPressureForTesting(_ pressure: Bool) {
+        feedQueue.sync { underMemoryPressure = pressure }
+    }
+
     // MARK: - Setup
 
     /// Same open pattern as `HLSRemuxer` / `SourceProbe`: the caller's headers
@@ -1554,27 +1586,32 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             while !stopped {
                 drainPending()
 
+                // Live only — a film is never holding, and asks nothing to know
+                // it: no lock, no gate.
+                let holding = isHoldingTheClock()
+                clockIsHeld = holding
+                // Live only: the picture packets that were set aside while the decoded
+                // queue was full are decoded first, in order, as far as it has room now -
+                // before anything is read, so before any picture packet read later.
+                try decodeDeferredVideo()
+
                 let videoDepth = underMemoryPressure ? min(2, videoDepthSetting) : videoDepthSetting
                 let audioDepth = underMemoryPressure ? min(8, pacing.audioDepth) : pacing.audioDepth
                 let videoWantsMore = videoDecoder != nil && pendingVideo.count < videoDepth
                 let audioWantsMore = audioDecoder != nil && pendingAudio.count < audioDepth
-                // Live only — a film is never holding, and asks nothing to know
-                // it: no lock, no gate.
-                let holding = isHoldingTheClock()
                 guard videoWantsMore || audioWantsMore || reachedEOF || holding else { pauseFeedLoop(); return }
 
                 // The bound on "read for whoever is still hungry": one stream's
                 // queue may run ahead of its depth while we chase the other, but
                 // not without limit — and for video the limit is BYTES, because
                 // a frame count says nothing about what 4K costs.
-                let videoByteCap = underMemoryPressure
-                    ? pacing.maxPendingVideoBytes / 4
-                    : pacing.maxPendingVideoBytes
-                let videoCapped = heldVideoBytes >= videoByteCap
-                    || pendingVideo.count >= videoDepth * pacing.hardCapMultiplier
+                let videoCapped = isVideoQueueCapped()
                 let audioCapped = pendingAudio.count >= audioDepth * pacing.hardCapMultiplier
 
                 if reachedEOF {
+                    // Live only: what is still set aside is decoded, in order, before the
+                    // decoder is asked for its tail - the tail ends the stream.
+                    if !deferredVideo.isEmpty { return }
                     if videoTailPending, !videoCapped, let videoDecoder {
                         videoTailPending = try videoDecoder.receiveOneAtEOF(emit: acceptVideo)
                         continue
@@ -1594,7 +1631,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // host's memory guard (`pendingVideoBytes`) to catch. The pending
                 // audio has no count limit while the hold lasts: its bound is the
                 // hold's length (`LiveStartGate`).
-                if (videoCapped || audioCapped) && !holding { pauseFeedLoop(); return }
+                //
+                // Live only, the same for a clock that runs: a full picture queue does not
+                // stop the reader while the sound still wants more and the picture packets
+                // it reads meanwhile have somewhere to wait compressed
+                // (`readerMayPassTheVideoCap`); only when they have not does it stop here.
+                if (videoCapped || audioCapped) && !holding {
+                    if !readerMayPassTheVideoCap(videoCapped: videoCapped, audioWantsMore: audioWantsMore) {
+                        pauseFeedLoop()
+                        return
+                    }
+                }
 
                 try readAndDecodeOnePacket()
             }
@@ -1647,7 +1694,14 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private func clearPendingVideo() {
         pendingVideo.removeAll()
         heldVideoBytes = 0
-        if live != nil { publishHeldPictures() }
+        if live != nil {
+            publishHeldPictures()
+            // Every place that drops the decoded pictures does it because the position
+            // they belong to is gone - a flush, a seek, a rewind for a track switch, the
+            // teardown - and the pictures set aside belong to the same position: they
+            // are freed with them, never decoded after it.
+            releaseDeferredVideo()
+        }
     }
 
     // MARK: - The live start (feed queue)
@@ -1658,9 +1712,18 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// first audio buffers late (the sound sets in a moment later), instead of the
     /// reader standing still and never seeing the audio. `false` for a film
     /// before it has looked at anything.
+    ///
+    /// **The picture packets set aside count as room** (`DeferredVideoQueue`): while the
+    /// decoded pictures are at the gate's cap, the pictures read next wait compressed
+    /// instead of being decoded (`deferVideoPacketIfNeeded`), so the reader can still
+    /// reach the audio, which a 1080 picture at 50 a second - 128 MiB are 0.86 s of it -
+    /// would otherwise never let it do before `holdCap` starts the clock without it. The
+    /// hold is still bounded: by the set-aside queue's own bounds, and before them by the
+    /// gate's timer (`LiveTuning.Gate.maxWaitMilliseconds`). The gate itself is not changed.
     private func isHoldingTheClock() -> Bool {
         guard let live, let startGate else { return false }
-        let room = pendingVideo.count < live.gate.holdFrames && heldVideoBytes < live.gate.holdBytes
+        let decodedRoom = pendingVideo.count < live.gate.holdFrames && heldVideoBytes < live.gate.holdBytes
+        let room = decodedRoom || deferredVideo.hasRoom
         switch startGate.hold(roomLeft: room, start: { timeline.setRate(1, time: timeline.currentTime) }) {
         case .notHolding:
             return false
@@ -1670,6 +1733,105 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             emit(.clockStarted(by: opener))
             return false
         }
+    }
+
+    // MARK: - Picture packets set aside (live only, feed queue)
+
+    /// Whether the decoded pictures are at the cap the reader stops at: the byte cap
+    /// (a quarter of it under memory pressure) or four times the video depth in
+    /// pictures. The expression `pump()` always had, a function because the set-aside
+    /// pictures ask it too.
+    private func isVideoQueueCapped() -> Bool {
+        let videoDepth = underMemoryPressure ? min(2, videoDepthSetting) : videoDepthSetting
+        let videoByteCap = underMemoryPressure
+            ? pacing.maxPendingVideoBytes / 4
+            : pacing.maxPendingVideoBytes
+        return heldVideoBytes >= videoByteCap
+            || pendingVideo.count >= videoDepth * pacing.hardCapMultiplier
+    }
+
+    /// Live only: whether the decoded pictures are as many as they may be **right now**,
+    /// so that the next picture packet waits compressed instead of being decoded. While
+    /// the clock is held (`held`) that is the start gate's cap (`holdFrames`, `holdBytes`:
+    /// the caps of `isVideoQueueCapped` are lifted for the hold, and under memory pressure
+    /// too, as they always were); otherwise it is the pump's own.
+    private func decodedQueueIsFull(clockIsHeld held: Bool) -> Bool {
+        if held, let live {
+            return pendingVideo.count >= live.gate.holdFrames || heldVideoBytes >= live.gate.holdBytes
+        }
+        return isVideoQueueCapped()
+    }
+
+    /// Live only: whether the reader may read on although the decoded pictures are at
+    /// their cap - the sound still wants more, and the picture packets it reads on the
+    /// way have somewhere to wait compressed (`DeferredVideoQueue.hasRoom`). Asked
+    /// before a read. A film's reader has never been allowed.
+    private func readerMayPassTheVideoCap(videoCapped: Bool, audioWantsMore: Bool) -> Bool {
+        live != nil && videoCapped && audioWantsMore && deferredVideo.hasRoom
+    }
+
+    /// Live only, the hook of `readAndDecodeOnePacket`: a picture packet that has been
+    /// read and has passed the join is **set aside instead of decoded** when
+    /// - the decoded pictures are full (`decodedQueueIsFull`), or
+    /// - pictures are already set aside - **the order is strict**: a packet read later is
+    ///   never decoded ahead of one that was read earlier, so it goes behind them
+    ///   whatever the decoded queue says.
+    ///
+    /// It is **never dropped**: whether the queue has room was asked before the read
+    /// (`readerMayPassTheVideoCap`, `isHoldingTheClock`), and a packet that was read is
+    /// kept, so the queue may hold one more than its bound says. The one failure is a copy
+    /// that cannot be made (out of memory), which fails the stream like a failed read.
+    ///
+    /// - Returns: whether the packet was set aside; `false` for a film, with the queue
+    ///   switched off, and when the packet is to be decoded now.
+    private func deferVideoPacketIfNeeded(_ packet: UnsafeMutablePointer<AVPacket>) throws -> Bool {
+        guard live != nil, deferredVideo.isOn else { return false }
+        guard !deferredVideo.isEmpty || decodedQueueIsFull(clockIsHeld: clockIsHeld) else { return false }
+        // The stream's own time base turns the packet's decode time into seconds (the span bound);
+        // a transport stream's is 1/90000, which a source with no stream to ask is taken to have.
+        var timeBase = AVRational(num: 1, den: 90_000)
+        if let input, let stream = input.pointee.streams[Int(packet.pointee.stream_index)] {
+            timeBase = stream.pointee.time_base
+        }
+        try deferredVideo.append(packet, timeBase: timeBase)
+        return true
+    }
+
+    /// Live only, at the top of every pass of the feed loop (after the sinks were
+    /// served, before anything is read): the picture packets that were set aside are
+    /// decoded **in the order they came**, for as long as the decoded pictures have
+    /// room (`decodedQueueIsFull`). They go first: nothing read after them is decoded
+    /// before they are.
+    ///
+    /// A packet taken out is freed whether its decode throws or not. A **rejoin** (the
+    /// join of a live source put back on after the decoder was reopened, `joiningVideo`)
+    /// ends the queue: what was set aside belongs to the decoder that was thrown away and
+    /// refers to pictures the new one never saw, as the packets the join skips do. They are
+    /// freed, and counted with the join's own skipped video packets (`skippedPackets`) -
+    /// not dropped silently.
+    private func decodeDeferredVideo() throws {
+        guard live != nil else { return }
+        while !stopped, !deferredVideo.isEmpty {
+            if joiningVideo {
+                let skipped = deferredVideo.count
+                releaseDeferredVideo()
+                stateLock.withLock { storedSkippedVideoPackets += skipped }
+                return
+            }
+            if decodedQueueIsFull(clockIsHeld: clockIsHeld) { return }
+            guard let packet = deferredVideo.popFirst() else { return }
+            defer { deferredVideo.free(packet) }
+            try videoDecoder?.decode(packet, emit: acceptVideo)
+        }
+    }
+
+    /// Live only: free every picture packet that was set aside. For every place that
+    /// loses the position they belong to - a flush, a seek, a rewind for a track switch,
+    /// an error, the teardown - and nowhere else: a track switch that could not rewind
+    /// the demuxer keeps them, they are the next pictures in line.
+    private func releaseDeferredVideo() {
+        guard !deferredVideo.isEmpty else { return }
+        deferredVideo.releaseAll()
     }
 
     /// Live only: the feed loop has come round with nothing to read. AVFoundation
@@ -1963,6 +2125,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 joiningVideo = false
             }
             if live != nil { noteVideoPacket(packet) }
+            if live != nil, try deferVideoPacketIfNeeded(packet) { return }
             try videoDecoder?.decode(packet, emit: acceptVideo)
         case audioStreamIndex:
             if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {
@@ -2079,6 +2242,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         videoSink.stopRequestingSamples()
         audioSink.stopRequestingSamples()
         timeline.setRate(0, time: timeline.currentTime)
+        // Live only: the picture packets set aside will not be decoded now - the session
+        // is over.
+        releaseDeferredVideo()
         failureError = error
         setState(.failed)
     }
