@@ -408,10 +408,18 @@ struct LibavLogTapPipelineTests {
         scope.begin(now: LibavTestClock().now)
         let h264 = LibavTestContext("h264")
         let probeRuns = LibavTestRecord<Int>()
+        // This test's own lines are the ones said on its own thread. While the process's
+        // callback is routed here, a decoder of another suite on another thread can say
+        // a line too (seen: "[h264] no frame!"); such a line is ignored, never counted.
+        let ownThread = pthread_mach_thread_np(pthread_self())
+        let ownLines = LibavTestRecord<LibavLogLine>()
+        tap.observer = { line, thread in if thread == ownThread { ownLines.add(line) } }
+        func ownPending() -> [LibavLogLine] { tap.pending.filter { ownLines.values.contains($0) } }
 
         // A probe inside the callback, after the line is formatted: logs through libav's callback, which is this tap.
         LibavLogTap.withProcessCallback(routedTo: tap) {
             tap.reentrancyProbe = {
+                guard pthread_mach_thread_np(pthread_self()) == ownThread else { return }
                 guard probeRuns.values.isEmpty else { return }
                 probeRuns.add(1)
                 libavLog(AV_LOG_WARNING, "from inside the callback", from: h264.pointer)
@@ -420,22 +428,24 @@ struct LibavLogTapPipelineTests {
             tap.reentrancyProbe = nil
         }
         // Both were kept, the inner one first (it finished first), and nothing is left locked.
-        #expect(tap.pendingTexts == ["[h264] from inside the callback", "[h264] the outer line"])
-        #expect(tap.counters.formatted == 2)
+        #expect(ownPending().map(\.text) == ["[h264] from inside the callback", "[h264] the outer line"])
+        #expect(ownLines.values.count == 2)
         #expect(tap.activeScopes == 1)
+        let ownTexts = Set(ownLines.values.map(\.text))
 
         // The consumer's side: forwarding with a closure that logs - the closure is called with no lock held.
         let told = LibavTestRecord<String>()
         let outcome = scope.forward()
         for event in outcome {
-            if case .libavMessage(_, let text) = event {
+            if case .libavMessage(_, let text) = event, ownTexts.contains(text) {
                 // What the pipeline's closure does with each event: log, which takes the tap's lock.
                 tap.say(AV_LOG_WARNING, "reply to %s", from: h264.pointer, text)
                 told.add(text)
             }
         }
         #expect(told.values.count == 2)
-        #expect(tap.pending.count == 2)
+        #expect(ownPending().count == 2)
+        tap.observer = nil
         _ = scope.end()
     }
 }
