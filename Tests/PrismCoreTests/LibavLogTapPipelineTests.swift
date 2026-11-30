@@ -430,6 +430,8 @@ struct LibavLogTapPipelineTests {
         // Both were kept, the inner one first (it finished first), and nothing is left locked.
         #expect(ownPending().map(\.text) == ["[h264] from inside the callback", "[h264] the outer line"])
         #expect(ownLines.values.count == 2)
+        // Foreign lines can only raise the tap-wide count, never lower it.
+        #expect(tap.counters.formatted >= ownLines.values.count)
         #expect(tap.activeScopes == 1)
         let ownTexts = Set(ownLines.values.map(\.text))
 
