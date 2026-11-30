@@ -46,11 +46,12 @@ public enum GateOpener: Sendable, Equatable {
 /// fields), `hardwareRefused` (VideoToolbox was asked for and the pictures came
 /// in software), `hardwareRetried` (VideoToolbox failed on the first picture and
 /// was opened once more), `skippedWaitingForParameterSets` (keyframes the join
-/// passed over because the stream carried no parameter sets in them) and
-/// `libavMessage` (what libavcodec and libavformat say about the stream, for the
-/// host's log). They are measurements for the log: nothing in the pipeline waits
-/// for the host to read them, and a host that ignores them loses a diagnosis and
-/// nothing else.
+/// passed over because the stream carried no parameter sets in them),
+/// `routedByParameterSets` (what the SPS said about interlaced coding, and the
+/// decoder's route because of it) and `libavMessage` (what libavcodec and
+/// libavformat say about the stream, for the host's log). They are measurements
+/// for the log: nothing in the pipeline waits for the host to read them, and a
+/// host that ignores them loses a diagnosis and nothing else.
 public enum LiveEvent: Sendable, Equatable {
     /// The first video packet the demuxer handed on that a decoder can start
     /// from: one libavformat flags as a keyframe (an IDR, or an I picture with
@@ -175,4 +176,23 @@ public enum LiveEvent: Sendable, Equatable {
     /// is the keyframe (after it), and alone for a join that does not wait for one
     /// (`LiveTuning.skipUndecodableBeforeFirstKeyframe` off).
     case firstAccessUnit(key: Bool, idr: Bool, sps: Bool, pps: Bool, byteCount: Int)
+
+    /// What the stream's **sequence parameter set** said about how its pictures are
+    /// coded, and what the video decoder was opened as because of it: `interlacedCoding`
+    /// is the SPS's `frame_mbs_only_flag == 0` (field pictures or macroblock-adaptive
+    /// frame/field coding: the coding tools of an interlaced broadcast, whatever the
+    /// container says about the fields), `hardwareOff` that **the SPS took VideoToolbox
+    /// away**: Apple's hardware decoder refuses such a stream (`VTDecompressionSession`
+    /// answers `kVTVideoDecoderMalfunctionErr`, and libavcodec's hardware set-up then
+    /// falls back to software without an error), so the decoder was opened for the CPU
+    /// at once - with the live slice threads, and with the deinterlacer on. `false`
+    /// for a stream the SPS calls progressive, and for a decoder that was never on
+    /// the hardware.
+    ///
+    /// H.264 only, live only. Said once per start, **after `firstAccessUnit` and before
+    /// the first picture** (the SPS is the decoder's extradata, or - when the probe found
+    /// none - the one in the packet the join starts on, read before that packet is
+    /// decoded). **Not said** when no SPS could be read or understood: the route is then
+    /// what it always was.
+    case routedByParameterSets(interlacedCoding: Bool, hardwareOff: Bool)
 }
