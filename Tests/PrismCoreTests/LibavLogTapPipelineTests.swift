@@ -102,8 +102,8 @@ struct LibavLogTapPipelineTests {
         #expect(film.level.history.isEmpty, "a film moved libav's level")
         #expect(film.tap.activeScopes == 0)
         #expect(film.scope.snapshot == LibavPipelineScope.State(), "a film began its scope")
-        #expect(libavTexts(film.events.events).isEmpty, "a film was told what libav said")
-        #expect(film.events.events.isEmpty, "a film got a live event")
+        #expect(libavTexts(film.events.everything).isEmpty, "a film was told what libav said")
+        #expect(film.events.everything.isEmpty, "a film got a live event")
 
         // The counter-proof: the same arrangement with a live pipeline begins the scope, raises the level and
         // tells the host what was said.
@@ -118,7 +118,7 @@ struct LibavLogTapPipelineTests {
         live.tap.say(AV_LOG_ERROR, "said while a channel plays", from: h264.pointer)
         drain(live, rounds: 5)
         live.pipeline.stop()
-        #expect(libavTexts(live.events.events).contains("[h264] said while a channel plays"))
+        #expect(libavTexts(live.events.everything).contains("[h264] said while a channel plays"))
     }
 
     // MARK: - The scope's life in a live pipeline
@@ -151,7 +151,7 @@ struct LibavLogTapPipelineTests {
                 Issue.record("load failed: \(error)")
             }
         }
-        let told = libavTexts(rig.events.events)
+        let told = libavTexts(rig.events.everything)
         // The real decoder says things of its own in a start's window (a re-init of its context); the two lines
         // of this test are in the list, in the order libav was given them.
         let firstAt = try #require(told.firstIndex(of: "[h264] first"), "told: \(told)")
@@ -160,9 +160,9 @@ struct LibavLogTapPipelineTests {
         #expect(nested.values == ["[h264] first"], "the host's closure did not run")
         // The line the closure logged was kept, not lost and not deadlocked: told at the next pass or at the end.
         rig.pipeline.stop()
-        #expect(libavTexts(rig.events.events).contains("[h264] from the host's closure"))
+        #expect(libavTexts(rig.events.everything).contains("[h264] from the host's closure"))
         // Levels as libav put them: the events carry libav's own numbers.
-        #expect(rig.events.events.contains(.libavMessage(level: AV_LOG_ERROR, text: "[h264] second 2")))
+        #expect(rig.events.everything.contains(.libavMessage(level: AV_LOG_ERROR, text: "[h264] second 2")))
     }
 
     @Test("The level goes back to WARNING ten seconds after a live load on the pipeline's own clock, and not before")
@@ -209,7 +209,7 @@ struct LibavLogTapPipelineTests {
         #expect(stopped.level.current == AV_LOG_WARNING, "stop() left libav at VERBOSE")
         #expect(stopped.scope.snapshot.ended)
         #expect(stopped.tap.activeScopes == 0)
-        #expect(libavTexts(stopped.events.events) == ["[h264] the last words before stop"])
+        #expect(libavTexts(stopped.events.everything) == ["[h264] the last words before stop"])
         // A second stop, and the deinit after it, change nothing.
         stopped.pipeline.stop()
         #expect(stopped.tap.activeScopes == 0)
@@ -255,7 +255,7 @@ struct LibavLogTapPipelineTests {
         let rig = makeRig(live: LiveTuning())
         let events = rig.events
         rig.pipeline.onStateChange = { state in
-            if state == .failed { toldAtTheFailure.add(libavTexts(events.events).count) }
+            if state == .failed { toldAtTheFailure.add(libavTexts(events.everything).count) }
         }
         // The real libav callback, routed to the test's tap: what libav itself logs while the decoder rejects the picture.
         LibavLogTap.withProcessCallback(routedTo: rig.tap) {
@@ -268,7 +268,7 @@ struct LibavLogTapPipelineTests {
             }
         }
         #expect(rig.pipeline.state == .failed)
-        let told = libavTexts(rig.events.events)
+        let told = libavTexts(rig.events.everything)
         #expect(!told.isEmpty, "libav said nothing the host could read about the failure")
         let offenders = told.filter { $0.count > LibavLogTap.maxTextBytes || $0.contains(" @ 0x") || $0.contains("://") }
         #expect(offenders.isEmpty, "told: \(told)")
