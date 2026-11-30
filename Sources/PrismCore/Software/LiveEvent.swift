@@ -157,9 +157,10 @@ public enum LiveEvent: Sendable, Equatable {
     /// A message libavcodec or libavformat logged about the stream (`level` is its
     /// `AV_LOG_*` level, `text` one line with no address, host, path or token in it;
     /// the tap that makes them drops every line that has one). At most a dozen per
-    /// start, identical consecutive lines collapsed. From whichever thread libav
-    /// logged on, **never** from inside libav's callback: the host's closure runs
-    /// like it does for every other event.
+    /// start, identical consecutive lines collapsed. On the feed queue like every
+    /// other event, **never** from inside libav's callback (which only puts the line
+    /// in a ring, on whichever thread libav logged on): the host's closure runs like
+    /// it does for every other event.
     case libavMessage(level: Int32, text: String)
 
     /// What the first picture the decoder produced says about its fields and its size,
