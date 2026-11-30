@@ -94,17 +94,27 @@ final class ManualTiming: @unchecked Sendable {
 /// pipeline's locks makes that thread wait for the lock the callback's own
 /// thread holds: it never finishes, and the limit turns a deadlock into a
 /// finding.
+///
+/// The reads run on a thread of their own and not on `DispatchQueue.global()`,
+/// and the limit is long. While the whole suite runs, a block put on the global
+/// queue waits for a worker thread the system is slow to start: the hop from
+/// `async` to the block's first line was measured at 0.5 to 1.3 s in a run with
+/// no more than the older suites, and at 2.2 s next to newer ones - a hop, not a
+/// deadlock, and the old limit of 2 s turned it into a failure at
+/// `UniversalVideoTests` (`hostReads.outcomes == [true]`). A thread that is
+/// started by hand needs no worker from the pool. A passing run never waits for
+/// the limit; only a deadlock does, and that is a finding whatever the limit.
 final class CallbackProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var finished: [Bool] = []
 
     func read(_ reads: @escaping @Sendable () -> Void) {
         let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread {
             reads()
             done.signal()
-        }
-        let ok = done.wait(timeout: .now() + 2) == .success
+        }.start()
+        let ok = done.wait(timeout: .now() + 10) == .success
         lock.withLock { finished.append(ok) }
     }
 
@@ -257,17 +267,23 @@ struct LiveGateTests {
 
     /// - Parameter probe: when given, the callback also reads the pipeline from another
     ///   thread each time it is called (`CallbackProbe`), as a host's callback may.
+    /// - Parameter deferral: the live pump's set-aside queue of compressed pictures
+    ///   (`DeferredVideoQueue`); `nil` is the pipeline's default. A test that is about the
+    ///   reader standing at its caps with the sound behind them - as the pump did before the
+    ///   queue - passes `.off`; the pump with the queue is `PumpDeferralTests`.
     private func makeRig(
         live: LiveTuning?, timing: SoftwarePlaybackPipeline.Timing? = nil, probe: CallbackProbe? = nil,
-        _ teardown: Teardown
+        deferral: DeferredVideoQueue.Settings? = nil, _ teardown: Teardown
     ) -> Rig {
         let video = RecordingVideoSink()
         let audio = RecordingAudioSink()
         let timeline = LockedTimeline()
         let events = EventLog()
         let time = ManualTiming()
+        var pacing = SoftwarePlaybackPipeline.Pacing()
+        if let deferral { pacing.deferredVideo = deferral }
         let pipeline = SoftwarePlaybackPipeline(
-            videoSink: video, audioSink: audio, timeline: timeline,
+            videoSink: video, audioSink: audio, timeline: timeline, pacing: pacing,
             allowHardwareDecode: false, live: live, timing: timing ?? time.timing
         )
         pipeline.onLiveEvent = { [weak pipeline] event in
@@ -335,11 +351,11 @@ struct LiveGateTests {
     /// pipeline that has loaded it and read as far as its caps let it.
     private func tuneIn(
         _ stream: TransportStreamFixture, live: LiveTuning, timing: SoftwarePlaybackPipeline.Timing? = nil,
-        probe: CallbackProbe? = nil, _ teardown: Teardown
+        probe: CallbackProbe? = nil, deferral: DeferredVideoQueue.Settings? = nil, _ teardown: Teardown
     ) async throws -> Rig {
         let url = try await relay(of: stream, teardown)
         let probed = try await SourceProbe.openDetached(url: url, live: live)
-        let rig = makeRig(live: live, timing: timing, probe: probe, teardown)
+        let rig = makeRig(live: live, timing: timing, probe: probe, deferral: deferral, teardown)
         try rig.pipeline.load(probed: probed)
         settle(rig.pipeline)
         return rig
@@ -495,7 +511,9 @@ struct LiveGateTests {
 
         // --- A live channel, with two margins
         for marginMilliseconds in [250, 1000] {
-            let rig = try await tuneIn(stream, live: tuning(margin: marginMilliseconds), teardown)
+            // The set-aside queue is off: this test is about a clock that waits for sound the reader has
+            // not reached when `play()` comes. (With the queue the reader reaches it - `PumpDeferralTests`.)
+            let rig = try await tuneIn(stream, live: tuning(margin: marginMilliseconds), deferral: .off, teardown)
             let gate = try #require(rig.pipeline.startGateForTesting)
             let anchor = try #require(gate.snapshot.anchor)
 
@@ -615,7 +633,8 @@ struct LiveGateTests {
         // of the first test: the sound is 1.8 s behind the picture, beyond what the reader has queued before
         // `play()` — 16 pictures at this tuning's depth, 24 at a film's.)
         let lagged = try source.withAudioBehindThePicture(by: 1.8)
-        let sound = try await tuneIn(lagged, live: tuning(margin: 250, maxWait: limit), teardown)
+        // (The set-aside queue is off: with it the reader has the sound in hand before `play()`.)
+        let sound = try await tuneIn(lagged, live: tuning(margin: 250, maxWait: limit), deferral: .off, teardown)
         let soundGate = try #require(sound.pipeline.startGateForTesting)
         // The precondition: at `play()` no sound is in hand, so something has to be waited for.
         try #require(sound.timeline.starts == 0)
@@ -650,10 +669,13 @@ struct LiveGateTests {
         // depth, 24 at a film's), so it is the hold that crosses them.
         let stream = try TransportStreamFixture.load().withAudioBehindThePicture(by: 3.0)
 
+        // The set-aside queue is off: the caps of the HOLD are what the test is about, with the reader
+        // standing where they stop it. (With the queue, the pictures past a cap wait compressed and the
+        // sound opens the gate; its own cap is `PumpDeferralTests`.)
         /// A channel asked to play: how many pictures it held when it was done, whether it had sound, how
         /// often its clock started, and what one decoded picture is in bytes.
         func play(_ live: LiveTuning) async throws -> (pictures: Int, sound: Bool, starts: Int, frameBytes: Int) {
-            let rig = try await tuneIn(stream, live: live, teardown)
+            let rig = try await tuneIn(stream, live: live, deferral: .off, teardown)
             let gate = try #require(rig.pipeline.startGateForTesting)
             let frameBytes = decodedBytes(of: try #require(rig.video.enqueued.first))
             try #require(rig.timeline.starts == 0 && frameBytes > 0)
@@ -717,7 +739,8 @@ struct LiveGateTests {
         // --- 2. No sound by the time 20 pictures are held: the cap opens the gate, the clock runs on, the
         // sound that comes is behind it — and the host is told how many buffers were, once.
         let intact = try source.withAudioBehindThePicture(by: 2.0)
-        let two = try await tuneIn(intact, live: tuning(holdFrames: 20), probe: probe, teardown)
+        // (The set-aside queue is off: with it the sound is reached and opens the gate before the cap.)
+        let two = try await tuneIn(intact, live: tuning(holdFrames: 20), probe: probe, deferral: .off, teardown)
         let twoGate = try #require(two.pipeline.startGateForTesting)
         let twoAnchor = try #require(twoGate.snapshot.anchor)
         two.pipeline.play()

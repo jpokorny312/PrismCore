@@ -237,6 +237,73 @@ source-compatible.)
   device, and the parts that need VideoToolbox are skipped on a machine that has none.
   Whether a real channel's failures come through these three calls is not examined.
 
+- **The live pump sets compressed pictures aside instead of stopping at its caps, so that
+  the reader reaches the sound of a channel: `DeferredVideoQueue` (fast player, B3 (a) and
+  (a3)).** In a channel's transport stream the sound sits behind the picture of its time
+  (0.74 to 0.9 s on the channel that hung); the pump stopped reading when the decoded
+  pictures were at their cap, so the reader stood in front of the sound, the audio
+  renderer ran dry and the clock - which waits for the sound - waited with it. Now a
+  **live** source's pump goes on reading while the audio wants more: a picture packet
+  that is read while the decoded queue is at its cap (or, while the start gate holds the
+  clock, at the gate's `holdFrames` / `holdBytes`) is copied (`av_packet_clone`) into a
+  queue and decoded later. The queue is bounded by 6 MiB or 4 s of stream time, whichever
+  comes first (`Pacing.deferredVideo`, `.off` switches it off); the bound is asked
+  *before* a read, a packet that was read is always kept, and at the bound the reader
+  stops as it did - **no picture packet is ever dropped**. Order is strict: what is set
+  aside is decoded before any picture packet that is read afterwards, and the copy of
+  a packet is freed after it was decoded. The queue is released (every copy freed) at a
+  flush, at a seek, at the rewind of a track switch or an audio offset, at `stop()` and
+  `deinit`, and on an error; at the end of the stream what is set aside is decoded
+  first and the decoder's tail after it. A packet the join drops (`joiningVideo`) is
+  counted in `skippedPackets` like one that was read. `LiveStartGate` is unchanged: its
+  room rule in the pump is `decodedRoom || deferralHasRoom`, so with room in the queue
+  the clock starts by the sound (`GateOpener.audio`), and with the queue full it opens by
+  its cap (`.holdCap`) as before. A film has no queue and no new state: its loop is the
+  one it was.
+
+  *What is not shown.* Everything ran on a transport stream made at test time from the
+  committed fixture (the sound moved behind the picture, the pictures timed for 50 a
+  second, 320x192 pictures with the caps set in their own sizes); nothing ran on a
+  device, on a real channel or with the real display layer, and the memory the queue
+  takes next to 1080i pictures (6 MiB of compressed picture at most) was not measured
+  on a phone. Four tests of `LiveGateTests` that pin the old stop at the caps run with
+  the queue switched off.
+
+- **`SoftwarePlaybackPipeline.liveCounters` counts: whether the app or the source made the
+  sound drop out, and whether the reader stood still for the picture (fast player, B0.4
+  and B0.5).** The accessor and the `LiveCounters` struct came with the API skeleton
+  and read zeros; now a **live** pipeline counts, on the feed queue, in a plain value
+  (`LiveCounterBook`: no clock, no lock; the time is an argument) that a small class
+  (`LiveCounterGauge`) publishes under a lock of its own, as `HeldPictureGauge` does for
+  `pendingVideoBytes` - so a host reads it from any thread without waiting for the
+  network - on the pipeline's own time source (`Timing.now`, injectable). A film has no
+  gauge, takes no lock and reads `.zero`. Counting only: nothing the pipeline does
+  depends on a number.
+
+  - `audioGaps` / `audioGapMilliseconds`: an audio buffer handed to the renderer starts
+    behind the running clock *after the sound has been in time at least once*;
+    consecutive late buffers are one gap, and the milliseconds are the part that lay
+    behind the clock. The run of late buffers a start leaves behind the clock is
+    `LiveEvent.audioLate`'s and is not counted again.
+  - `audioAheadMinMilliseconds`: the lowest lead of the sound over the clock (the end of
+    the buffer handed over before, minus the clock) since the host last read it; **a
+    read starts the window over**; `0` when nothing was measured.
+  - `audioJumps`: a buffer starts more than 100 ms from the end of the one before it.
+  - `corruptVideoPackets` / `corruptAudioPackets`: packets the demuxer flagged
+    `AV_PKT_FLAG_CORRUPT` (its MPEG-TS demuxer does that for a continuity error), per
+    selected stream.
+  - `heldByVideoCap` and `deferredLimitHit`, **two separate counters, each with its
+    milliseconds**: episodes, not passes. The first is the reader stopping because the
+    decoded pictures are at their cap while the sound wants more; the second is the
+    same stop with the set-aside pictures (`DeferredVideoQueue`) switched on and at
+    their bound. An episode that is still open counts up to the moment of the read.
+
+  *What is not shown.* The counters were driven with a transport stream made at test
+  time (one transport packet with a wrong continuity counter, the sound moved behind
+  the picture, a clock moved by hand) and with the book on its own; nothing ran on a
+  device or on a real channel, so how large the numbers are on a channel that drops out,
+  and what the app does with them, is not known from here.
+
 - **A software path that can start and run a live source: the start gate, `play()` and
   `pause()` from the caller's thread, the hold, the feed loop's sleep, `LiveEvent`s and
   the readable sizes (part 2 of 2: the start and the feed loop).** Additive, behind the
