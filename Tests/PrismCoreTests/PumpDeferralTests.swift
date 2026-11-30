@@ -205,6 +205,67 @@ struct PumpDeferralTests {
         #expect(on.ledger.living == aside.count, "every copy is either held or freed")
     }
 
+    @Test("The reader passes the pictures' cap only while the sound wants more: with the sound at its cap too it reads nothing, and it reads on once the sound is played out")
+    func testTheReaderPassesThePictureCapOnlyWhileTheSoundWantsMore() throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        // The sound 0.8 s behind its picture, as on the channel that hung, and the decoded pictures capped at
+        // three, one under the video queue's depth of 4. The cap is the bytes': a picture that costs a lot
+        // (a 4K one) reaches it before the depth does, so the picture queue is full and still "wants more",
+        // and the loop gets to the line that asks whether the reader may pass the cap. (Capped by their
+        // depth, the pictures would stop a reader whose sound is full one line earlier, and nothing would
+        // be asked here.) With the sound full as well, the sound is the one thing left that can say no.
+        let stream = try channel(lag: 0.8)
+        let frameBytes = try pictureBytes(of: stream, teardown)
+        let cap = 3 * frameBytes
+        let ledger = PacketLedger()
+        let rig = try tuneIn(stream, live: tuning(), ledger: ledger, maxPendingVideoBytes: cap, teardown)
+        let pipeline = rig.pipeline
+        // The queue's own bounds, the defaults the rig gave it.
+        let seconds = DeferredVideoQueue.Settings().maxSpanSeconds
+        let bytes = DeferredVideoQueue.Settings().maxBytes
+
+        // --- 1. The pictures are at their cap and the sound is at its cap: the reader stands.
+        let standing = pipeline.deferredVideoForTesting
+        try #require(pipeline.pendingVideoBytes >= cap, "the decoded pictures are not at their cap")
+        try #require(pipeline.pendingVideoFramesForTesting < 4, "the picture queue is full by its depth: the line is never reached")
+        try #require(standing.count > 0, "no picture was set aside: the reader never passed the cap on its way to the sound")
+        try #require(rig.audio.queued.count == rig.audio.capacity, "the sound did not fill its renderer")
+        // The queue had room - its bound is not what stopped the reader ...
+        #expect(standing.spanSeconds < seconds && standing.bytes < bytes,
+                "the queue's own bound stopped the reader, not the sound: \(standing)")
+        // ... and the reader was never held by the pictures' cap while the sound wanted more.
+        #expect(pipeline.liveCounters.heldByVideoCap == 0 && pipeline.liveCounters.deferredLimitHit == 0)
+
+        // --- 2. The pictures are played out and the loop decodes from the queue - and still reads
+        // nothing: the sound is as full as it was. Only the picture renderer is played out.
+        let copiesWhenStanding = ledger.copies
+        let freesWhenStanding = ledger.frees
+        let picturesBefore = rig.video.enqueued.count
+        let soundBefore = rig.audio.enqueued.count
+        for _ in 0..<4 { rig.video.playOut() }
+        settle(pipeline)
+        try #require(rig.video.enqueued.count > picturesBefore, "the picture renderer was not refilled: the loop did not run")
+        try #require(ledger.frees > freesWhenStanding, "nothing was decoded from the queue: the loop did not run")
+        try #require(rig.audio.enqueued.count == soundBefore, "the sound moved while only the pictures were played out")
+        #expect(ledger.copies == copiesWhenStanding,
+                "the reader passed the pictures' cap with the sound at its cap: \(ledger.copies - copiesWhenStanding) more pictures were set aside")
+
+        // --- 3. The lift: the sound is played out, wants more again, and the reader passes the cap again -
+        // the pictures it reads on the way wait compressed - and stands once more at the sound's cap.
+        rig.audio.playOut()
+        settle(pipeline)
+        let after = pipeline.deferredVideoForTesting
+        #expect(rig.audio.enqueued.count > soundBefore, "the sound was not read")
+        #expect(ledger.copies > copiesWhenStanding, "the reader did not pass the pictures' cap although the sound wanted more")
+        #expect(rig.audio.queued.count == rig.audio.capacity, "the reader did not go on until the sound was full again")
+        #expect(after.spanSeconds < seconds && after.bytes < bytes,
+                "the queue's own bound stopped the reader this time, not the sound: \(after)")
+        #expect(ledger.living == after.count, "every copy is either held or freed")
+        #expect(pipeline.liveCounters.heldByVideoCap == 0 && pipeline.liveCounters.deferredLimitHit == 0)
+        #expect(pipeline.state != .failed, "failed: \(String(describing: pipeline.failureError))")
+    }
+
     @Test("The pictures come out in the order they were read, none lost and none twice - the same as without the queue")
     func testThePicturesStayInOrderNoneLostNoneDoubled() throws {
         let teardown = Teardown()
