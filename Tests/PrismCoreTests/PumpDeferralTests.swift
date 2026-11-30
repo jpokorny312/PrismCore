@@ -312,6 +312,44 @@ struct PumpDeferralTests {
         #expect(rig.pipeline.state != .failed, "the stream failed")
     }
 
+    @Test("At the end of the stream with the clock still held, the decoder's tail does not overtake the pictures set aside (a gate cap below the loop's cap)")
+    func testTheDecoderTailDoesNotOvertakeWhatIsSetAsideWhileTheClockIsHeld() async throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        // 60 pictures and one audio PES (224 ms), which never covers the margin of a second: nothing but the
+        // gate's timer opens the gate, so the whole stream is read with the clock held.
+        let stream = try TransportStreamFixture.load().withAudioBehindThePicture(by: 0.5, firstAudioPES: 1, pictures: 60)
+        let reference = try await playedOut(stream, deferral: .off, teardown)
+        try #require(reference.pictures.count >= 55, "the reference run delivered \(reference.pictures.count) pictures")
+
+        // The gate's cap is 6 pictures, below the loop's own cap (16): the decoded pictures are full for the
+        // hold while the loop's cap still says there is room - the one case in which only the check at the end
+        // of the stream keeps the decoder's tail (which ends the decoder's input) behind the pictures set aside.
+        let ledger = PacketLedger()
+        let rig = try await tuneIn(stream, live: tuning(margin: 1000, holdFrames: 6), ledger: ledger,
+                                   parked: true, teardown)
+        rig.pipeline.play()
+        rig.video.unpark()
+        settle(rig.pipeline)
+
+        // The precondition: the clock is held, the stream has been read to its end, most pictures wait compressed.
+        let waiting = rig.pipeline.deferredVideoForTesting.count
+        try #require(rig.timeline.starts == 0 && clockOpeners(rig).isEmpty, "the gate opened: nothing is held")
+        try #require(rig.pipeline.state == .playing)
+        try #require(waiting >= 35, "only \(waiting) pictures were set aside")
+        try #require(ledger.copies == ledger.frees + waiting)
+        #expect(rig.pipeline.state != .failed, "failed: \(String(describing: rig.pipeline.failureError))")
+
+        // The timer opens the gate; the clock runs and the renderers play everything out.
+        rig.time.fire(0)
+        drain(rig, rounds: 90)
+        #expect(clockOpeners(rig) == [.timer])
+        #expect(rig.pipeline.state != .failed, "failed: \(String(describing: rig.pipeline.failureError))")
+        #expect(presentationTimes(rig.video.enqueued) == reference.pictures, "the pictures differ from the ones decoded at once")
+        #expect(rig.pipeline.deferredVideoForTesting.count == 0)
+        #expect(ledger.copies == ledger.frees)
+    }
+
     // MARK: - Release
 
     @Test("Stopping frees every picture that was set aside, once")
