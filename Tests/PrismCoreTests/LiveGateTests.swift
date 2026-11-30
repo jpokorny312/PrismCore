@@ -54,7 +54,12 @@ final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [LiveEvent] = []
     func record(_ event: LiveEvent) { lock.withLock { stored.append(event) } }
-    var events: [LiveEvent] { lock.withLock { stored } }
+    /// The start's moments. Not libav's own lines (`.libavMessage`): what libav says depends on
+    /// the FFmpeg build and the stream, and it lands among the moments at no fixed place, so a
+    /// list of moments could not be compared with it in it.
+    var events: [LiveEvent] { lock.withLock { stored.filter { if case .libavMessage = $0 { false } else { true } } } }
+    /// Everything told, libav's lines included.
+    var everything: [LiveEvent] { lock.withLock { stored } }
 }
 
 /// The pipeline's time, by hand: a gate's timer is captured and runs out when the
@@ -806,7 +811,7 @@ struct LiveGateTests {
 
         // --- And the callback was never called under a lock: its reads of the pipeline, made from another
         // thread, all came back, once for every event of every flow above.
-        let said = [one, two, three, four, skipping, leaving].map { $0.events.events.count }.reduce(0, +)
+        let said = [one, two, three, four, skipping, leaving].map { $0.events.everything.count }.reduce(0, +)
         #expect(probe.outcomes.count == said)
         #expect(probe.outcomes.allSatisfy { $0 }, "a callback was called under a lock")
     }

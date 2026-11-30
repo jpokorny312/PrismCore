@@ -404,6 +404,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private let counterGauge: LiveCounterGauge?
     /// Time, behind a seam: the gate's timer and the feed loop's sleep.
     private let timing: Timing
+    /// Live only: this start's part in the process's libav log tap (`LibavPipelineScope`,
+    /// `SoftwarePlaybackPipeline+LibavTap.swift`). `nil` for a film, always. Feed-queue state.
+    var libavScope: LibavPipelineScope?
 
     /// The things this pipeline asks the clock of the world for. A seam
     /// because a test cannot wait for a gate's 1.5 s, or measure whether a loop
@@ -771,6 +774,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             joinNeedsParameterSets = false
             parameterSetWaitStartedAt = nil
             setState(.loading)
+            if live != nil { beginLibavScope(now: timing.now) }
             do {
                 try open()
                 try makeDecoders(audioStreamIndex: audioStreamIndex)
@@ -2400,6 +2404,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
 
     private func readAndDecodeOnePacket() throws {
         guard let input, let packet else { return }
+        forwardLibavLines()
 
         let readResult = av_read_frame(input, packet)
         if readResult == swift_AVERROR_EOF() {
@@ -2607,6 +2612,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private func fail(_ error: any Error) {
         // A live clock must not start after this (a held gate's timer, a `play()`).
         startGate?.deactivate()
+        endLibavScope()   // libav's last words reach the host's log before the failure does
         // A read or decode error ends the session: the renderers keep whatever
         // they were given (so the last second still plays out) and the state
         // tells the host to route elsewhere.
@@ -2627,6 +2633,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     // MARK: - Teardown
 
     private func teardown() {
+        endLibavScope()
         cancelEndObserver()
         subtitleCues.reset()
         stateLock.withLock { storedSelectedSubtitleStreamIndex = nil }
