@@ -81,14 +81,22 @@ struct DeferredVideoQueue {
         let seconds: Double?
     }
 
+    /// Told after every change of the queue what it holds now (`bytes`, `spanSeconds`) and
+    /// whether the change was a packet put at its back (`packetAdded`) or packets leaving it
+    /// (decoded, or freed by `releaseAll()`). It is how a live pipeline counts the pictures
+    /// set aside (`LiveCounterGauge.queueObserver`); the queue's behaviour does not depend on it.
+    typealias Observer = (_ bytes: Int, _ spanSeconds: Double, _ packetAdded: Bool) -> Void
+
     private let settings: Settings
+    private let observer: Observer?
     private var entries: [Entry] = []
 
     /// Bytes of compressed picture held.
     private(set) var bytes = 0
 
-    init(_ settings: Settings = Settings()) {
+    init(_ settings: Settings = Settings(), observer: Observer? = nil) {
         self.settings = settings
+        self.observer = observer
     }
 
     /// Whether the queue is switched on at all (`Settings.isOn`).
@@ -131,6 +139,7 @@ struct DeferredVideoQueue {
         let size = Int(max(0, packet.pointee.size))
         entries.append(Entry(packet: copy, bytes: size, seconds: Self.seconds(of: UnsafePointer(copy), timeBase: timeBase)))
         bytes += size
+        observer?(bytes, spanSeconds, true)
     }
 
     /// The oldest packet, out of the queue. **The caller frees it** (`free(_:)`),
@@ -139,6 +148,7 @@ struct DeferredVideoQueue {
         guard !entries.isEmpty else { return nil }
         let entry = entries.removeFirst()
         bytes -= entry.bytes
+        observer?(bytes, spanSeconds, false)
         return entry.packet
     }
 
@@ -155,6 +165,7 @@ struct DeferredVideoQueue {
         for entry in entries { settings.free(entry.packet) }
         entries.removeAll()
         bytes = 0
+        if released > 0 { observer?(0, 0, false) }
         return released
     }
 }

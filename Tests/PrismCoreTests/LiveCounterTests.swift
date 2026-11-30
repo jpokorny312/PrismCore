@@ -131,6 +131,58 @@ struct LiveCounterTests {
         #expect(counted.deferredLimitHitMilliseconds == 500)
     }
 
+    /// The three numbers of the pictures set aside, in the order of `LiveCounters`.
+    private func setAside(_ counted: LiveCounters) -> [Int] {
+        [counted.deferredPackets, counted.deferredPeakKiB, counted.deferredPeakMilliseconds]
+    }
+
+    @Test("The pictures set aside: how many, and the most the queue held in KiB (rounded up) and in milliseconds, for a window that a read opens at the level the queue stands at")
+    func testThePicturesSetAsideAreCountedWithThePeaksOfTheQueueForTheWindow() {
+        var book = LiveCounterBook()
+        // --- A window with nothing in it, and an empty queue: zeros.
+        #expect(setAside(book.read(at: 0)) == [0, 0, 0])
+
+        // --- Three packets are put at the back (1 byte; 1536; 3000 bytes in all, 80 ms of stream), then the
+        // queue is decoded down to nothing: the window keeps the most it held, not where it ended.
+        book.setAsideQueueChanged(bytes: 1, spanSeconds: 0, packetAdded: true)
+        book.setAsideQueueChanged(bytes: 1536, spanSeconds: 0.04, packetAdded: true)
+        book.setAsideQueueChanged(bytes: 3000, spanSeconds: 0.08, packetAdded: true)
+        book.setAsideQueueChanged(bytes: 1500, spanSeconds: 0.04, packetAdded: false)
+        book.setAsideQueueChanged(bytes: 0, spanSeconds: 0, packetAdded: false)
+        #expect(setAside(book.read(at: 0)) == [3, 3, 80], "three packets; 3000 bytes are 3 KiB rounded up; 80 ms")
+        // --- The queue stands empty where the window opened, and nothing was set aside: zeros again.
+        #expect(setAside(book.read(at: 0)) == [0, 0, 0], "the packets are the window's, not a total")
+
+        // --- One packet that is still in the queue at the read ...
+        book.setAsideQueueChanged(bytes: 2500, spanSeconds: 0.1, packetAdded: true)
+        #expect(setAside(book.read(at: 0)) == [1, 3, 100])
+        // ... shows its level in every window after it, with nothing set aside in them.
+        #expect(setAside(book.read(at: 0)) == [0, 3, 100], "a queue that keeps holding shows its level")
+        #expect(setAside(book.read(at: 0)) == [0, 3, 100])
+
+        // --- The queue falls to exactly 1 KiB: the window it falls in has its start level as the peak, the
+        // next one opens at the new level, and 1024 bytes are 1 KiB, not 2.
+        book.setAsideQueueChanged(bytes: 1024, spanSeconds: 0.02, packetAdded: false)
+        #expect(setAside(book.read(at: 0)) == [0, 3, 100])
+        #expect(setAside(book.read(at: 0)) == [0, 1, 20], "1024 bytes are 1 KiB")
+        // One byte more is 2.
+        book.setAsideQueueChanged(bytes: 1025, spanSeconds: 0.03, packetAdded: true)
+        #expect(setAside(book.read(at: 0)) == [1, 2, 30])
+
+        // --- A release (a flush, a seek, the stop): the level is zero for the window that opens after it.
+        book.setAsideQueueChanged(bytes: 0, spanSeconds: 0, packetAdded: false)
+        #expect(setAside(book.read(at: 0)) == [0, 2, 30], "the window that saw the release still has the level it opened at")
+        #expect(setAside(book.read(at: 0)) == [0, 0, 0], "after the release the queue is empty")
+
+        // --- Any content reads at least 1 KiB.
+        book.setAsideQueueChanged(bytes: 1, spanSeconds: 0, packetAdded: true)
+        #expect(setAside(book.read(at: 0)) == [1, 1, 0])
+
+        // --- The milliseconds are rounded, not cut: 3750 ticks of a 90 kHz clock are 41.67 ms.
+        book.setAsideQueueChanged(bytes: 2, spanSeconds: 3750.0 / 90_000, packetAdded: true)
+        #expect(setAside(book.read(at: 0)) == [1, 1, 42])
+    }
+
     @Test("The gauge counts on the clock it was given, takes its lock for every report and read, and answers from any thread")
     func testTheGaugePublishesUnderALockOnItsInjectedClock() {
         let clock = ManualClock()

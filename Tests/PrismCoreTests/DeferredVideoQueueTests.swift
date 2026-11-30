@@ -200,4 +200,57 @@ struct DeferredVideoQueueTests {
         try append(&backwards, dts: 0)
         #expect(backwards.spanSeconds == 0)
     }
+    // MARK: - What the queue tells the counters
+
+    /// The three numbers of the pictures set aside, in the order of `LiveCounters`.
+    private func setAside(_ counted: LiveCounters) -> [Int] {
+        [counted.deferredPackets, counted.deferredPeakKiB, counted.deferredPeakMilliseconds]
+    }
+
+    @Test("The counters hear of every packet put in, taken out and released - once each, a failed copy not at all - and read what the queue held")
+    func testTheCountersHearWhatTheQueueHolds() throws {
+        let ledger = PacketLedger()
+        // A queue that tells a gauge what it holds after every change, as a live pipeline's does; the
+        // gauge's clock stands still (nothing here is about time).
+        let gauge = LiveCounterGauge(now: { 0 })
+        var queue = DeferredVideoQueue(ledger.settings(), observer: gauge.queueObserver)
+        try #require(gauge.acquisitions == 0)
+        #expect(setAside(gauge.read()) == [0, 0, 0], "nothing set aside, nothing held")
+        try #require(gauge.acquisitions == 1, "a read takes the lock once")
+
+        // --- Three packets (700 bytes each, a half second apart) are put in: one count and one lock each,
+        // and the peak is what the queue holds after the last: 2100 bytes (3 KiB rounded up), a second.
+        for tag in 1...3 { try append(&queue, size: 700, dts: Int64(tag - 1) * 45_000, tag: UInt8(tag)) }
+        #expect(gauge.acquisitions == 4, "one lock for each packet put in")
+        #expect(setAside(gauge.read()) == [3, 3, 1000])
+
+        // --- One is taken out to be decoded: nothing is set aside, the window's peak is where it opened ...
+        let popped = queue.popFirst()
+        let taken = try #require(popped)
+        queue.free(taken)
+        #expect(gauge.acquisitions == 6, "the read before, one lock for the packet taken out")
+        #expect(setAside(gauge.read()) == [0, 3, 1000], "the peak is the most it held in the window, not where it stands")
+        // ... and the window after it opens at the level the queue stands at: 1400 bytes, half a second.
+        #expect(setAside(gauge.read()) == [0, 2, 500])
+
+        // --- A packet that cannot be copied is not put in, and nothing is counted or locked for it
+        ledger.failCopy(number: 4)
+        let before = gauge.acquisitions
+        #expect(throws: (any Error).self) { try append(&queue, size: 5000, dts: 90_000, tag: 4) }
+        #expect(queue.count == 2)
+        #expect(gauge.acquisitions == before, "a packet that did not get in is not counted")
+        #expect(setAside(gauge.read()) == [0, 2, 500])
+
+        // --- A release: the window that sees it keeps the level it opened at, and the next one opens empty
+        try append(&queue, size: 1, dts: 90_000, tag: 5)
+        #expect(queue.releaseAll() == 3)
+        #expect(ledger.living == 0)
+        #expect(setAside(gauge.read()) == [1, 2, 500])
+        #expect(setAside(gauge.read()) == [0, 0, 0], "after the release the queue is empty")
+        // Releasing nothing tells nobody anything.
+        let idle = gauge.acquisitions
+        #expect(queue.releaseAll() == 0)
+        #expect(gauge.acquisitions == idle, "a release of an empty queue takes no lock")
+        #expect(setAside(gauge.read()) == [0, 0, 0])
+    }
 }
