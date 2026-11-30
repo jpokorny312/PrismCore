@@ -1371,6 +1371,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    /// The video decoder asks for a rejoin after the next packet it is handed, as it does
+    /// after a hardware failure (`SoftwareVideoDecoder.requestRejoinForTesting`). On the feed
+    /// queue. `false` when there is no video decoder. For tests.
+    func requestVideoRejoinForTesting() -> Bool {
+        feedQueue.sync {
+            guard let videoDecoder else { return false }
+            videoDecoder.requestRejoinForTesting()
+            return true
+        }
+    }
+
     /// Whether the video join is (again) looking for its start: no packet has been
     /// handed to the decoder since the join began or since it was begun anew after a
     /// hardware failure (`rejoinVideo`). For tests.

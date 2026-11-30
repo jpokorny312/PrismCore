@@ -955,6 +955,13 @@ final class SoftwareVideoDecoder {
         return true
     }
 
+    /// The decoder says it was reopened (`needsRejoin`) without a hardware failure to cause it:
+    /// what `recoverFromHardwareFailure` leaves behind, for a test of the owner's side on the
+    /// CPU route. Live only, as the real flag is. For tests.
+    func requestRejoinForTesting() {
+        if live != nil { needsRejoin = true }
+    }
+
     /// Whether the owner has to start the join again, once: the flag is cleared by
     /// the asking. The pipeline asks after every packet it hands the decoder.
     func consumeRejoin() -> Bool {
