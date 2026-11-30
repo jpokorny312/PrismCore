@@ -200,9 +200,13 @@ struct LibavLogTapPipelineTests {
         defer { for url in [file, damagedFile] { try? FileManager.default.removeItem(at: url) } }
         let h264 = LibavTestContext("h264")
 
-        // --- Stopped: the host calls stop() on a pipeline that plays.
+        // --- Stopped: the host calls stop() on a pipeline whose feed loop is idle. The feed queue is waited for
+        // first: a stop() that comes while the pump `load` queued is still to run trips the read guard, the pump
+        // fails out of its read, and fail(_:) ends the scope - then teardown() would not be what this tests.
         let stopped = makeRig(live: LiveTuning())
         try stopped.pipeline.load(url: file)
+        stopped.pipeline.waitForFeedQueue()
+        #expect(stopped.pipeline.state != .failed, "the precondition: nothing failed the pipeline before stop()")
         #expect(stopped.level.current == AV_LOG_VERBOSE, "the precondition: the start put libav at VERBOSE")
         stopped.tap.say(AV_LOG_ERROR, "the last words before stop", from: h264.pointer)
         stopped.pipeline.stop()
@@ -315,6 +319,35 @@ struct LibavLogTapPipelineTests {
         #expect(here != other.values.first, "the precondition: two different threads")
         // The line is what is kept: no pointer in it, whatever libav's own prefix would have said.
         #expect(mine.allSatisfy { !$0.text.contains("0x") })
+    }
+
+    @Test("A live load with nothing armed makes its scope on the process's own tap, libav's real level goes to VERBOSE, and the callback it installs hands that tap what libav says")
+    func testALiveLoadRegistersWithTheProcessTap() throws {
+        let stream = try TransportStreamFixture.load()
+        let file = try stream.write()
+        defer { try? FileManager.default.removeItem(at: file) }
+        let h264 = LibavTestContext("h264")
+        let marker = "marker \(UUID().uuidString.prefix(8))"
+        let seen = LibavTestRecord<String>()
+        let tap = LibavLogTap.shared
+        tap.observer = { line, _ in seen.add(line.text) }
+        defer { tap.observer = nil }
+        // The arrangement of the app: no scope put in beforehand, the pipeline's own clock, libav's own level.
+        let pipeline = SoftwarePlaybackPipeline(
+            videoSink: RecordingVideoSink(), audioSink: RecordingAudioSink(), timeline: LockedTimeline(),
+            allowHardwareDecode: false, live: LiveTuning()
+        )
+        defer { pipeline.stop() }
+        #expect(pipeline.libavScope == nil, "the precondition: nothing is armed")
+        try pipeline.load(url: file)
+        let scope = try #require(pipeline.libavScope, "a live load did not make a scope")
+        #expect(scope.snapshot.began)
+        #expect(tap.activeScopes >= 1)
+        // libav's real level: other suites' live pipelines come and go, and all of them go through the same count,
+        // so while this start's window is open it cannot be anything else.
+        #expect(av_log_get_level() == AV_LOG_VERBOSE, "the first seconds of a live start are not at VERBOSE")
+        libavLog(AV_LOG_WARNING, "%s", from: h264.pointer, marker)
+        #expect(seen.values.contains("[h264] \(marker)"), "libav's callback did not hand the line to the process's tap: \(seen.values.suffix(5))")
     }
 
     @Test("Many threads logging at once never overfill the ring, never wait for each other for long, and every line is either kept or counted")
