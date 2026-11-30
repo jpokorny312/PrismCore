@@ -15,9 +15,8 @@ import Libavformat
 /// the cap.
 ///
 /// The sources are transport streams made out of the committed `h264_ac3_30s.ts`
-/// (`TransportStreamFixture.withAudioBehindThePicture`, `withPictureRate`) behind a
-/// loopback relay that answers one plain 200 with no `Accept-Ranges` - the input the
-/// app really has for a channel. A claim about a pipeline *with* the queue has its
+/// (`TransportStreamFixture.withAudioBehindThePicture`, `withPictureRate`), written to a
+/// file at test time. A claim about a pipeline *with* the queue has its
 /// counter-proof in the same test: the same stream with the queue switched off
 /// (`DeferredVideoQueue.Settings.off`), which does what the pump did before it.
 ///
@@ -71,18 +70,6 @@ struct PumpDeferralTests {
                    time: time, ledger: ledger)
     }
 
-    /// A loopback relay for one transport stream: every request gets the whole stream as a
-    /// plain 200, no `Accept-Ranges`.
-    private func relay(of stream: TransportStreamFixture, _ teardown: Teardown) async throws -> URL {
-        let body = stream.data
-        let origin = try ScriptedHTTPServer { _ in
-            .respond(status: 200, headers: ["Content-Type": "video/mp2t"], body: body)
-        }
-        let root = try await origin.start()
-        teardown.add { origin.stop() }
-        return root.appendingPathComponent("live.ts")
-    }
-
     /// The channel's tuning with what a test of the pump has to set: an analysis long
     /// enough to see sound that comes this late in the stream, a video queue of 4 (a
     /// hard cap of 16 pictures), and everything the test is not about at a value that
@@ -109,21 +96,24 @@ struct PumpDeferralTests {
         pipeline.waitForFeedQueue()
     }
 
-    /// A channel on a relay: probed the way the app probes one and handed to a pipeline
-    /// that has loaded it and read as far as its caps let it (unless `parked`: then the
-    /// feed queue is held still, with nothing read but the first picture, and the caller
-    /// releases it with `rig.video.unpark()`).
+    /// A channel's bytes in a file, loaded by a pipeline with the channel's tuning and read as far as
+    /// its caps let it (unless `parked`: then the feed queue is held still, with nothing read but the
+    /// first picture, and the caller releases it with `rig.video.unpark()`). A file and not a relay
+    /// on loopback: a relay needs worker threads of its own (a listener, a connection) next to the
+    /// feed queue's, and the whole suite runs close to the limit of 64 that libdispatch has for them
+    /// - a test that needs more of them slows the others' limits down. What these tests ask of the
+    /// pump does not depend on the transport.
     private func tuneIn(
         _ stream: TransportStreamFixture, live: LiveTuning, deferral: DeferredVideoQueue.Settings? = nil,
         ledger: PacketLedger = PacketLedger(), maxPendingVideoBytes: Int? = nil, pressure: Bool = false,
         parked: Bool = false, _ teardown: Teardown
-    ) async throws -> Rig {
-        let url = try await relay(of: stream, teardown)
-        let probed = try await SourceProbe.openDetached(url: url, live: live)
+    ) throws -> Rig {
+        let file = try stream.write()
+        teardown.add { try? FileManager.default.removeItem(at: file) }
         let rig = makeRig(live: live, deferral: deferral, ledger: ledger,
                           maxPendingVideoBytes: maxPendingVideoBytes, parked: parked, teardown)
         if pressure { rig.pipeline.setMemoryPressureForTesting(true) }
-        try rig.pipeline.load(probed: probed)
+        try rig.pipeline.load(url: file)
         if !parked { settle(rig.pipeline) }
         return rig
     }
@@ -149,8 +139,8 @@ struct PumpDeferralTests {
     }
 
     /// What one decoded picture of `stream` costs, as the pipeline counts it.
-    private func pictureBytes(of stream: TransportStreamFixture, _ teardown: Teardown) async throws -> Int {
-        let rig = try await tuneIn(stream, live: tuning(), deferral: .off, teardown)
+    private func pictureBytes(of stream: TransportStreamFixture, _ teardown: Teardown) throws -> Int {
+        let rig = try tuneIn(stream, live: tuning(), deferral: .off, teardown)
         let first = try #require(rig.video.enqueued.first, "no picture to measure")
         let bytes = decodedBytes(of: first)
         try #require(bytes > 0)
@@ -181,8 +171,8 @@ struct PumpDeferralTests {
     private func playedOut(
         _ stream: TransportStreamFixture, deferral: DeferredVideoQueue.Settings,
         ledger: PacketLedger = PacketLedger(), maxPendingVideoBytes: Int? = nil, _ teardown: Teardown
-    ) async throws -> (pictures: [CMTime], sound: [CMTime], rig: Rig) {
-        let rig = try await tuneIn(stream, live: tuning(), deferral: deferral, ledger: ledger,
+    ) throws -> (pictures: [CMTime], sound: [CMTime], rig: Rig) {
+        let rig = try tuneIn(stream, live: tuning(), deferral: deferral, ledger: ledger,
                                    maxPendingVideoBytes: maxPendingVideoBytes, teardown)
         drain(rig, rounds: 90)
         return (presentationTimes(rig.video.enqueued), presentationTimes(rig.audio.enqueued), rig)
@@ -191,7 +181,7 @@ struct PumpDeferralTests {
     // MARK: - The reader reaches the sound
 
     @Test("The reader reads on to the sound while the decoded pictures are at their cap; with the queue off it stops there")
-    func testTheReaderReachesTheSoundWhileThePicturesAreCapped() async throws {
+    func testTheReaderReachesTheSoundWhileThePicturesAreCapped() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         // The sound is 2 s behind the picture: 49 pictures at 24 a second, more than the 24 the loop holds
@@ -199,13 +189,13 @@ struct PumpDeferralTests {
         let stream = try channel(lag: 2.0)
 
         // --- Counter-proof: with the queue off the loop stops at its caps and never sees the sound
-        let off = try await tuneIn(stream, live: tuning(), deferral: .off, teardown)
+        let off = try tuneIn(stream, live: tuning(), deferral: .off, teardown)
         try #require(!off.video.enqueued.isEmpty, "the picture must be in hand")
         try #require(off.audio.enqueued.isEmpty, "the sound must be behind the caps")
         try #require(off.pipeline.pendingVideoFramesForTesting >= 16, "the loop must have stopped at its caps")
 
         // --- The queue on: the pictures read on the way wait compressed, and the sound is read
-        let on = try await tuneIn(stream, live: tuning(), teardown)
+        let on = try tuneIn(stream, live: tuning(), teardown)
         let held = on.pipeline.pendingVideoFramesForTesting
         let aside = on.pipeline.deferredVideoForTesting
         #expect(!on.audio.enqueued.isEmpty, "the sound was never reached")
@@ -216,14 +206,14 @@ struct PumpDeferralTests {
     }
 
     @Test("The pictures come out in the order they were read, none lost and none twice - the same as without the queue")
-    func testThePicturesStayInOrderNoneLostNoneDoubled() async throws {
+    func testThePicturesStayInOrderNoneLostNoneDoubled() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let stream = try channel(lag: 2.0, pictures: 150)
-        let frameBytes = try await pictureBytes(of: stream, teardown)
+        let frameBytes = try pictureBytes(of: stream, teardown)
 
         // The reference: the loop as it was, played out to the end.
-        let reference = try await playedOut(stream, deferral: .off, teardown)
+        let reference = try playedOut(stream, deferral: .off, teardown)
         try #require(reference.pictures.count >= 140, "the reference run delivered \(reference.pictures.count) pictures")
         try #require(!reference.sound.isEmpty)
         try #require(isStrictlyIncreasing(reference.pictures))
@@ -232,7 +222,7 @@ struct PumpDeferralTests {
         // then in use for most of the stream.
         for (name, cap) in [("default caps", nil), ("a cap of three pictures", 3 * frameBytes)] as [(String, Int?)] {
             let ledger = PacketLedger()
-            let queued = try await playedOut(stream, deferral: ledger.settings(), ledger: ledger,
+            let queued = try playedOut(stream, deferral: ledger.settings(), ledger: ledger,
                                              maxPendingVideoBytes: cap, teardown)
             try #require(ledger.copies > 20, "\(name): the queue was hardly used (\(ledger.copies) copies)")
             #expect(queued.pictures == reference.pictures, "\(name): the pictures differ from the ones decoded at once")
@@ -245,16 +235,16 @@ struct PumpDeferralTests {
     // MARK: - The bounds
 
     @Test("The queue stops the reader at its bound, seconds or bytes whichever comes first, and drops nothing")
-    func testTheSetAsideQueueStopsTheReaderAtItsBoundsAndLosesNothing() async throws {
+    func testTheSetAsideQueueStopsTheReaderAtItsBoundsAndLosesNothing() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let stream = try channel(lag: 2.0, pictures: 150)
-        let reference = try await playedOut(stream, deferral: .off, teardown)
+        let reference = try playedOut(stream, deferral: .off, teardown)
         try #require(reference.pictures.count >= 140)
 
         // --- Seconds: half a second of picture is 13 pictures at 24 a second; the sound is 49 away
         let bySeconds = PacketLedger()
-        let seconds = try await tuneIn(stream, live: tuning(), deferral: bySeconds.settings(maxSpanSeconds: 0.5),
+        let seconds = try tuneIn(stream, live: tuning(), deferral: bySeconds.settings(maxSpanSeconds: 0.5),
                                        ledger: bySeconds, teardown)
         let spanned = seconds.pipeline.deferredVideoForTesting
         try #require(seconds.audio.enqueued.isEmpty, "the sound lies beyond the bound: the reader must stand at it")
@@ -264,7 +254,7 @@ struct PumpDeferralTests {
 
         // --- Bytes: a few kilobytes, the same stream
         let byBytes = PacketLedger()
-        let bytes = try await tuneIn(stream, live: tuning(), deferral: byBytes.settings(maxBytes: 3000),
+        let bytes = try tuneIn(stream, live: tuning(), deferral: byBytes.settings(maxBytes: 3000),
                                      ledger: byBytes, teardown)
         let weighed = bytes.pipeline.deferredVideoForTesting
         try #require(bytes.audio.enqueued.isEmpty, "the sound lies beyond the bound: the reader must stand at it")
@@ -284,21 +274,21 @@ struct PumpDeferralTests {
     // MARK: - The end of the stream
 
     @Test("At the end of the stream what is set aside is decoded first and the decoder's tail comes after it")
-    func testTheEndOfTheStreamDecodesWhatIsSetAsideBeforeTheDecoderTail() async throws {
+    func testTheEndOfTheStreamDecodesWhatIsSetAsideBeforeTheDecoderTail() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         // 45 pictures with the sound 0.3 s behind them: 49 frames of sound, fewer than the renderer and the
         // loop's queue hold (32 and 24), so the reader wants sound to the very end of the stream; and the
         // decoded pictures capped at three, so most of the stream is set aside by the time it is read.
         let stream = try channel(lag: 0.3, pictures: 45)
-        let frameBytes = try await pictureBytes(of: stream, teardown)
+        let frameBytes = try pictureBytes(of: stream, teardown)
         let cap = 3 * frameBytes
 
-        let reference = try await playedOut(stream, deferral: .off, maxPendingVideoBytes: cap, teardown)
+        let reference = try playedOut(stream, deferral: .off, maxPendingVideoBytes: cap, teardown)
         try #require(reference.pictures.count >= 40, "the reference run delivered \(reference.pictures.count) pictures")
 
         let ledger = PacketLedger()
-        let rig = try await tuneIn(stream, live: tuning(), ledger: ledger, maxPendingVideoBytes: cap, teardown)
+        let rig = try tuneIn(stream, live: tuning(), ledger: ledger, maxPendingVideoBytes: cap, teardown)
         // The precondition: the whole stream has been read - pictures and sound - and most of the pictures
         // are still waiting compressed.
         let waiting = rig.pipeline.deferredVideoForTesting.count
@@ -313,20 +303,20 @@ struct PumpDeferralTests {
     }
 
     @Test("At the end of the stream with the clock still held, the decoder's tail does not overtake the pictures set aside (a gate cap below the loop's cap)")
-    func testTheDecoderTailDoesNotOvertakeWhatIsSetAsideWhileTheClockIsHeld() async throws {
+    func testTheDecoderTailDoesNotOvertakeWhatIsSetAsideWhileTheClockIsHeld() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         // 60 pictures and one audio PES (224 ms), which never covers the margin of a second: nothing but the
         // gate's timer opens the gate, so the whole stream is read with the clock held.
         let stream = try TransportStreamFixture.load().withAudioBehindThePicture(by: 0.5, firstAudioPES: 1, pictures: 60)
-        let reference = try await playedOut(stream, deferral: .off, teardown)
+        let reference = try playedOut(stream, deferral: .off, teardown)
         try #require(reference.pictures.count >= 55, "the reference run delivered \(reference.pictures.count) pictures")
 
         // The gate's cap is 6 pictures, below the loop's own cap (16): the decoded pictures are full for the
         // hold while the loop's cap still says there is room - the one case in which only the check at the end
         // of the stream keeps the decoder's tail (which ends the decoder's input) behind the pictures set aside.
         let ledger = PacketLedger()
-        let rig = try await tuneIn(stream, live: tuning(margin: 1000, holdFrames: 6), ledger: ledger,
+        let rig = try tuneIn(stream, live: tuning(margin: 1000, holdFrames: 6), ledger: ledger,
                                    parked: true, teardown)
         rig.pipeline.play()
         rig.video.unpark()
@@ -353,11 +343,11 @@ struct PumpDeferralTests {
     // MARK: - Release
 
     @Test("Stopping frees every picture that was set aside, once")
-    func testStoppingFreesWhatIsSetAside() async throws {
+    func testStoppingFreesWhatIsSetAside() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let ledger = PacketLedger()
-        let rig = try await tuneIn(try channel(lag: 2.0), live: tuning(), ledger: ledger, teardown)
+        let rig = try tuneIn(try channel(lag: 2.0), live: tuning(), ledger: ledger, teardown)
         let waiting = rig.pipeline.deferredVideoForTesting.count
         try #require(waiting > 0, "nothing was set aside: the stop has nothing to free")
         try #require(ledger.living == waiting)
@@ -466,13 +456,13 @@ struct PumpDeferralTests {
     }
 
     @Test("An error ends the session and frees what was set aside")
-    func testAnErrorFreesWhatIsSetAside() async throws {
+    func testAnErrorFreesWhatIsSetAside() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let ledger = PacketLedger()
         // The fifth copy finds no memory: the stream fails like a read that failed.
         ledger.failCopy(number: 5)
-        let rig = try await tuneIn(try channel(lag: 2.0), live: tuning(), ledger: ledger, teardown)
+        let rig = try tuneIn(try channel(lag: 2.0), live: tuning(), ledger: ledger, teardown)
 
         try #require(ledger.copies == 4, "the copy that fails must be the fifth: \(ledger.copies) were made")
         #expect(rig.pipeline.state == .failed)
@@ -485,14 +475,14 @@ struct PumpDeferralTests {
     // MARK: - A film
 
     @Test("A film sets nothing aside: its loop stops at its caps as it always did")
-    func testAFilmSetsNothingAside() async throws {
+    func testAFilmSetsNothingAside() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let stream = try channel(lag: 2.0)
 
         // --- Counter-proof: the same bytes, played live with the same settings, set pictures aside
         let liveLedger = PacketLedger()
-        _ = try await tuneIn(stream, live: tuning(), ledger: liveLedger, teardown)
+        _ = try tuneIn(stream, live: tuning(), ledger: liveLedger, teardown)
         try #require(liveLedger.copies > 0, "the settings do nothing for a live channel either")
 
         // --- A film: the file, no live tuning
@@ -523,7 +513,7 @@ struct PumpDeferralTests {
     // MARK: - Memory pressure
 
     @Test("The caps memory pressure shrinks are lifted only while the clock is held, and apply again after it")
-    func testTheMemoryPressureCapsAreLiftedOnlyWhileTheClockIsHeld() async throws {
+    func testTheMemoryPressureCapsAreLiftedOnlyWhileTheClockIsHeld() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let stream = try channel(lag: 2.0)
@@ -531,12 +521,12 @@ struct PumpDeferralTests {
         let live = tuning(holdFrames: 30)
 
         // --- Calm, no clock to hold: the loop stands at its hard cap of 16 pictures
-        let calm = try await tuneIn(stream, live: live, teardown)
+        let calm = try tuneIn(stream, live: live, teardown)
         let calmHeld = calm.pipeline.pendingVideoFramesForTesting
         #expect(calmHeld >= 16 && calmHeld <= 18, "calm: \(calmHeld)")
 
         // --- Under pressure, no clock to hold: it stands at 8 (a depth of 2, times 4)
-        let squeezed = try await tuneIn(stream, live: live, pressure: true, teardown)
+        let squeezed = try tuneIn(stream, live: live, pressure: true, teardown)
         let squeezedHeld = squeezed.pipeline.pendingVideoFramesForTesting
         #expect(squeezedHeld >= 8 && squeezedHeld <= 10, "under pressure: \(squeezedHeld)")
         #expect(squeezedHeld < calmHeld, "the pressure shrank nothing")
@@ -544,7 +534,7 @@ struct PumpDeferralTests {
         // --- Under pressure with the clock held (play() before the loop has read anything): both caps are
         // lifted and the gate's cap of 30 is what stops the decoding - the rest waits compressed, and the
         // sound opens the gate.
-        let holding = try await tuneIn(stream, live: live, pressure: true, parked: true, teardown)
+        let holding = try tuneIn(stream, live: live, pressure: true, parked: true, teardown)
         holding.pipeline.play()
         holding.video.unpark()
         settle(holding.pipeline)
@@ -572,8 +562,8 @@ struct PumpDeferralTests {
     private func playWithTheGatesCap(
         lag: Double, deferral: DeferredVideoQueue.Settings, ledger: PacketLedger, holdBytes: Int,
         _ teardown: Teardown
-    ) async throws -> (openers: [GateOpener], held: Int, setAside: Int, starts: Int) {
-        let rig = try await tuneIn(try channel50(lag: lag), live: tuning(holdBytes: holdBytes), deferral: deferral,
+    ) throws -> (openers: [GateOpener], held: Int, setAside: Int, starts: Int) {
+        let rig = try tuneIn(try channel50(lag: lag), live: tuning(holdBytes: holdBytes), deferral: deferral,
                                    ledger: ledger, parked: true, teardown)
         rig.pipeline.play()
         rig.video.unpark()
@@ -583,15 +573,15 @@ struct PumpDeferralTests {
     }
 
     @Test("A 1080-sized channel at 50 pictures a second whose sound is behind the gate's cap starts its clock by the sound, not by the cap")
-    func testTheClockStartsByAudioWhenTheSoundIsBehindTheGatesCapOfPictures() async throws {
+    func testTheClockStartsByAudioWhenTheSoundIsBehindTheGatesCapOfPictures() throws {
         let teardown = Teardown()
         defer { teardown.run() }
-        let frameBytes = try await pictureBytes(of: try channel50(lag: 1.3), teardown)
+        let frameBytes = try pictureBytes(of: try channel50(lag: 1.3), teardown)
         // 43 pictures (and a half: the cap is reached by the 44th, as in the cap test of `LiveGateTests`).
         let holdBytes = 43 * frameBytes + frameBytes / 2
 
         // --- Counter-proof: with the queue off the cap is reached with the sound still in the stream
-        let off = try await playWithTheGatesCap(lag: 1.3, deferral: .off, ledger: PacketLedger(),
+        let off = try playWithTheGatesCap(lag: 1.3, deferral: .off, ledger: PacketLedger(),
                                                 holdBytes: holdBytes, teardown)
         try #require(off.openers == [.holdCap], "the cap must open it without the queue: \(off.openers)")
         try #require(off.held >= 43, "the cap was not reached: \(off.held) pictures held")
@@ -599,7 +589,7 @@ struct PumpDeferralTests {
         // --- With the queue: the pictures past the cap wait compressed, the reader reaches the sound
         for lag in [0.8, 1.3] {
             let ledger = PacketLedger()
-            let on = try await playWithTheGatesCap(lag: lag, deferral: ledger.settings(), ledger: ledger,
+            let on = try playWithTheGatesCap(lag: lag, deferral: ledger.settings(), ledger: ledger,
                                                    holdBytes: holdBytes, teardown)
             #expect(on.openers == [.audio], "lag \(lag) s: the clock started by \(on.openers)")
             #expect(on.starts == 1, "lag \(lag) s: the clock started \(on.starts) times")
@@ -613,21 +603,21 @@ struct PumpDeferralTests {
     }
 
     @Test("When the set-aside queue is full the gate opens by its cap, as it did before the queue")
-    func testWhenTheSetAsideQueueIsFullTheGateOpensByItsCap() async throws {
+    func testWhenTheSetAsideQueueIsFullTheGateOpensByItsCap() throws {
         let teardown = Teardown()
         defer { teardown.run() }
-        let frameBytes = try await pictureBytes(of: try channel50(lag: 1.3), teardown)
+        let frameBytes = try pictureBytes(of: try channel50(lag: 1.3), teardown)
         let holdBytes = 43 * frameBytes + frameBytes / 2
 
         // --- Counter-proof: the same stream with room in the queue opens by the sound
         let roomy = PacketLedger()
-        let withRoom = try await playWithTheGatesCap(lag: 1.3, deferral: roomy.settings(), ledger: roomy,
+        let withRoom = try playWithTheGatesCap(lag: 1.3, deferral: roomy.settings(), ledger: roomy,
                                                      holdBytes: holdBytes, teardown)
         try #require(withRoom.openers == [.audio], "with room the sound must open it: \(withRoom.openers)")
 
         // --- A queue of one byte takes the first picture the reader reads past the cap and is full
         let full = PacketLedger()
-        let byBytes = try await playWithTheGatesCap(lag: 1.3, deferral: full.settings(maxBytes: 1), ledger: full,
+        let byBytes = try playWithTheGatesCap(lag: 1.3, deferral: full.settings(maxBytes: 1), ledger: full,
                                                     holdBytes: holdBytes, teardown)
         #expect(byBytes.openers == [.holdCap], "a full queue: the clock started by \(byBytes.openers)")
         #expect(byBytes.setAside >= 1 && byBytes.setAside <= 2, "\(byBytes.setAside) pictures set aside")
@@ -635,7 +625,7 @@ struct PumpDeferralTests {
 
         // --- The same with the queue full by seconds: a tenth of a second is five pictures at 50 a second
         let spanned = PacketLedger()
-        let bySeconds = try await playWithTheGatesCap(lag: 1.3, deferral: spanned.settings(maxSpanSeconds: 0.1),
+        let bySeconds = try playWithTheGatesCap(lag: 1.3, deferral: spanned.settings(maxSpanSeconds: 0.1),
                                                       ledger: spanned, holdBytes: holdBytes, teardown)
         #expect(bySeconds.openers == [.holdCap], "a full queue: the clock started by \(bySeconds.openers)")
         #expect(bySeconds.setAside >= 5 && bySeconds.setAside <= 8, "\(bySeconds.setAside) pictures set aside")

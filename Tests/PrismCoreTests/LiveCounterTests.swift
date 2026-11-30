@@ -152,18 +152,22 @@ struct LiveCounterTests {
         // Another thread reads it, with a limit: a gauge that waited for anything else would not answer.
         let answered = DispatchSemaphore(value: 0)
         let seen = HandedValue<LiveCounters?>(nil)
-        DispatchQueue.global().async {
-            seen.set(gauge.read())
-            answered.signal()
-        }
-        #expect(answered.wait(timeout: .now() + 2) == .success)
+        Self.readOnAnotherThread { seen.set(gauge.read()); answered.signal() }
+        #expect(Self.answers(answered, within: 10))
         #expect(seen.get()?.heldByVideoCap == 1)
     }
 
-    /// Whether `semaphore` is signalled within `seconds` (a plain function: an async test may not
-    /// wait on a semaphore itself).
+    /// Whether `semaphore` is signalled within `seconds`.
     private static func answers(_ semaphore: DispatchSemaphore, within seconds: Double) -> Bool {
         semaphore.wait(timeout: .now() + seconds) == .success
+    }
+
+    /// Run `work` on a thread of its own, not on a dispatch queue: the read that is being proved to need
+    /// no feed queue must not need a worker thread either - the whole suite runs close to the limit
+    /// libdispatch has for them, and a block queued to one can wait for seconds.
+    private static func readOnAnotherThread(_ work: @escaping @Sendable () -> Void) {
+        let thread = Thread(block: work)
+        thread.start()
     }
 
     // MARK: - On a stream
@@ -174,16 +178,6 @@ struct LiveCounterTests {
         let audio: RecordingAudioSink
         let timeline: LockedTimeline
         let clock: ManualClock
-    }
-
-    private func relay(of stream: TransportStreamFixture, _ teardown: Teardown) async throws -> URL {
-        let body = stream.data
-        let origin = try ScriptedHTTPServer { _ in
-            .respond(status: 200, headers: ["Content-Type": "video/mp2t"], body: body)
-        }
-        let root = try await origin.start()
-        teardown.add { origin.stop() }
-        return root.appendingPathComponent("live.ts")
     }
 
     private func tuning(videoDepth: Int = 4) -> LiveTuning {
@@ -201,12 +195,14 @@ struct LiveCounterTests {
         pipeline.waitForFeedQueue()
     }
 
-    /// A channel on a relay, loaded and read as far as its caps let it, with the counters' clock in the
-    /// test's hand (`live` nil is a film). `parked`: the feed queue stands still when `load` is over.
+    /// A channel's bytes in a file, loaded and read as far as its caps let it, with the counters' clock in
+    /// the test's hand (`live` nil is a film). `parked`: the feed queue stands still when `load` is over.
+    /// A file and not a relay on loopback: a relay takes worker threads of its own, and the whole suite
+    /// runs close to the limit libdispatch has for them (`PumpDeferralTests.tuneIn`).
     private func tuneIn(
         _ stream: TransportStreamFixture, deferral: DeferredVideoQueue.Settings = DeferredVideoQueue.Settings(),
         live: Bool = true, parked: Bool = false, _ teardown: Teardown
-    ) async throws -> Rig {
+    ) throws -> Rig {
         let clock = ManualClock()
         var timing = ManualTiming().timing
         timing.now = { clock.now }
@@ -222,15 +218,9 @@ struct LiveCounterTests {
         )
         teardown.add { pipeline.stop() }
         teardown.add { video.unpark() }
-        if let tuned {
-            let url = try await relay(of: stream, teardown)
-            let probed = try await SourceProbe.openDetached(url: url, live: tuned)
-            try pipeline.load(probed: probed)
-        } else {
-            let file = try stream.write()
-            teardown.add { try? FileManager.default.removeItem(at: file) }
-            try pipeline.load(url: file)
-        }
+        let file = try stream.write()
+        teardown.add { try? FileManager.default.removeItem(at: file) }
+        try pipeline.load(url: file)
         if !parked { settle(pipeline) }
         return Rig(pipeline: pipeline, video: video, audio: audio, timeline: timeline, clock: clock)
     }
@@ -245,7 +235,7 @@ struct LiveCounterTests {
     }
 
     @Test("The demuxer's corrupt flag is counted per stream; a clean stream counts none")
-    func testTheCorruptFlagOfTheDemuxerIsCountedPerStream() async throws {
+    func testTheCorruptFlagOfTheDemuxerIsCountedPerStream() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let clean = try TransportStreamFixture.load().withAudioBehindThePicture(by: 0.3, pictures: 90)
@@ -254,20 +244,20 @@ struct LiveCounterTests {
         let damagedAudio = try clean.withBrokenContinuity(ofPacket: 8, pid: TransportStreamFixture.audioPID)
 
         // --- Counter-proof: the clean stream, read just as far
-        let untouched = try await tuneIn(clean, teardown)
+        let untouched = try tuneIn(clean, teardown)
         try #require(!untouched.video.enqueued.isEmpty && !untouched.audio.enqueued.isEmpty, "both streams must have been read")
         #expect(untouched.pipeline.liveCounters.corruptVideoPackets == 0)
         #expect(untouched.pipeline.liveCounters.corruptAudioPackets == 0)
 
         // --- A picture damaged
-        let video = try await tuneIn(damagedVideo, teardown)
+        let video = try tuneIn(damagedVideo, teardown)
         try #require(!video.audio.enqueued.isEmpty)
         let videoCounted = video.pipeline.liveCounters
         #expect(videoCounted.corruptVideoPackets >= 1, "the damaged picture was not counted")
         #expect(videoCounted.corruptAudioPackets == 0)
 
         // --- Sound damaged
-        let audio = try await tuneIn(damagedAudio, teardown)
+        let audio = try tuneIn(damagedAudio, teardown)
         try #require(!audio.audio.enqueued.isEmpty)
         let audioCounted = audio.pipeline.liveCounters
         #expect(audioCounted.corruptAudioPackets >= 1, "the damaged sound was not counted")
@@ -275,7 +265,7 @@ struct LiveCounterTests {
     }
 
     @Test("The reader held at the picture cap while the sound wants more is counted, and the queue's bound separately")
-    func testTheReaderHeldByTheVideoCapIsCountedSeparatelyFromTheQueuesBound() async throws {
+    func testTheReaderHeldByTheVideoCapIsCountedSeparatelyFromTheQueuesBound() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         // The sound is 2 s behind the picture: 49 pictures at 24 a second.
@@ -284,7 +274,7 @@ struct LiveCounterTests {
         // --- A queue of half a second: the picture cap holds the reader, and the queue's bound does too
         var small = DeferredVideoQueue.Settings()
         small.maxSpanSeconds = 0.5
-        let bounded = try await tuneIn(stream, deferral: small, teardown)
+        let bounded = try tuneIn(stream, deferral: small, teardown)
         try #require(bounded.audio.enqueued.isEmpty, "the sound lies beyond the bound: the reader must stand at it")
         try #require(bounded.pipeline.deferredVideoForTesting.count > 0)
         bounded.clock.advance(milliseconds: 750)
@@ -295,7 +285,7 @@ struct LiveCounterTests {
         #expect(held.deferredLimitHitMilliseconds == 750)
 
         // --- No queue: only the picture cap holds the reader; the bound has nothing to say
-        let off = try await tuneIn(stream, deferral: .off, teardown)
+        let off = try tuneIn(stream, deferral: .off, teardown)
         try #require(off.audio.enqueued.isEmpty)
         off.clock.advance(milliseconds: 300)
         let offHeld = off.pipeline.liveCounters
@@ -305,7 +295,7 @@ struct LiveCounterTests {
         #expect(offHeld.deferredLimitHitMilliseconds == 0)
 
         // --- A queue with room: the reader is never held, and goes on to the sound
-        let roomy = try await tuneIn(stream, teardown)
+        let roomy = try tuneIn(stream, teardown)
         try #require(!roomy.audio.enqueued.isEmpty)
         roomy.clock.advance(milliseconds: 500)
         let free = roomy.pipeline.liveCounters
@@ -318,10 +308,10 @@ struct LiveCounterTests {
     }
 
     @Test("The sound counters follow the running clock: the lowest lead, a gap when the clock runs past the sound, no jump in a clean stream")
-    func testTheSoundCountersFollowTheRunningClock() async throws {
+    func testTheSoundCountersFollowTheRunningClock() throws {
         let teardown = Teardown()
         defer { teardown.run() }
-        let rig = try await tuneIn(try TransportStreamFixture.load().withAudioBehindThePicture(by: 1.0), teardown)
+        let rig = try tuneIn(try TransportStreamFixture.load().withAudioBehindThePicture(by: 1.0), teardown)
         rig.pipeline.play()
         settle(rig.pipeline)
         try #require(rig.timeline.rate == 1, "the clock must run")
@@ -347,10 +337,10 @@ struct LiveCounterTests {
     }
 
     @Test("A film counts nothing and takes no lock for it; its counters read zero")
-    func testAFilmCountsNothingAndTakesNoLock() async throws {
+    func testAFilmCountsNothingAndTakesNoLock() throws {
         let teardown = Teardown()
         defer { teardown.run() }
-        let film = try await tuneIn(try TransportStreamFixture.load().withAudioBehindThePicture(by: 0.5), live: false, teardown)
+        let film = try tuneIn(try TransportStreamFixture.load().withAudioBehindThePicture(by: 0.5), live: false, teardown)
         film.pipeline.play()
         drain(film, rounds: 6)
         try #require(!film.video.enqueued.isEmpty && !film.audio.enqueued.isEmpty, "the film must have played")
@@ -361,19 +351,16 @@ struct LiveCounterTests {
     }
 
     @Test("The counters can be read from any thread while the feed queue stands still")
-    func testTheCountersAreReadableWhileTheFeedQueueStandsStill() async throws {
+    func testTheCountersAreReadableWhileTheFeedQueueStandsStill() throws {
         let teardown = Teardown()
         defer { teardown.run() }
-        let rig = try await tuneIn(try TransportStreamFixture.load().withAudioBehindThePicture(by: 2.0), parked: true, teardown)
+        let rig = try tuneIn(try TransportStreamFixture.load().withAudioBehindThePicture(by: 2.0), parked: true, teardown)
         // The feed queue is parked: nothing that waits for it can answer.
         let pipeline = rig.pipeline
         let answered = DispatchSemaphore(value: 0)
         let seen = HandedValue<LiveCounters?>(nil)
-        DispatchQueue.global().async {
-            seen.set(pipeline.liveCounters)
-            answered.signal()
-        }
-        #expect(Self.answers(answered, within: 2), "the counters waited for the feed queue")
+        Self.readOnAnotherThread { seen.set(pipeline.liveCounters); answered.signal() }
+        #expect(Self.answers(answered, within: 10), "the counters waited for the feed queue")
         #expect(seen.get() == LiveCounters.zero)
     }
 }
