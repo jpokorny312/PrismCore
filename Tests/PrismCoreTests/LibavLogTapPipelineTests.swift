@@ -138,6 +138,7 @@ struct LibavLogTapPipelineTests {
                 nested.add(text)
             }
         }
+        var toldBeforeStop: [String] = []
         LibavLogTap.withProcessCallback(routedTo: rig.tap) {
             do {
                 try rig.pipeline.load(url: file)
@@ -147,19 +148,21 @@ struct LibavLogTapPipelineTests {
                 libavLog(AV_LOG_WARNING, "first", from: h264.pointer)
                 libavLog(AV_LOG_ERROR, "second %d", from: h264.pointer, Int32(2))
                 drain(rig, rounds: 4)
+                toldBeforeStop = libavTexts(rig.events.everything)
+                // Still routed: what the host's closure logs while the last words are told lands in this tap too.
+                rig.pipeline.stop()
             } catch {
                 Issue.record("load failed: \(error)")
             }
         }
-        let told = libavTexts(rig.events.everything)
         // The real decoder says things of its own in a start's window (a re-init of its context); the two lines
-        // of this test are in the list, in the order libav was given them.
-        let firstAt = try #require(told.firstIndex(of: "[h264] first"), "told: \(told)")
-        let secondAt = try #require(told.firstIndex(of: "[h264] second 2"), "told: \(told)")
-        #expect(firstAt < secondAt, "the host was told the lines out of order: \(told)")
+        // of this test are in the list, in the order libav was given them, and were told by the feed loop - before
+        // the stop that would have told them anyway.
+        let firstAt = try #require(toldBeforeStop.firstIndex(of: "[h264] first"), "told: \(toldBeforeStop)")
+        let secondAt = try #require(toldBeforeStop.firstIndex(of: "[h264] second 2"), "told: \(toldBeforeStop)")
+        #expect(firstAt < secondAt, "the host was told the lines out of order: \(toldBeforeStop)")
         #expect(nested.values == ["[h264] first"], "the host's closure did not run")
         // The line the closure logged was kept, not lost and not deadlocked: told at the next pass or at the end.
-        rig.pipeline.stop()
         #expect(libavTexts(rig.events.everything).contains("[h264] from the host's closure"))
         // Levels as libav put them: the events carry libav's own numbers.
         #expect(rig.events.everything.contains(.libavMessage(level: AV_LOG_ERROR, text: "[h264] second 2")))
@@ -297,6 +300,8 @@ struct LibavLogTapPipelineTests {
             _ = scope.end()
             tap.observer = nil
         }
+        // The ring is the process's: what other suites' pipelines left in it must not be what fills it up.
+        _ = scope.forward()
         let marker = UUID().uuidString.prefix(8)
 
         // On this thread: the callback runs inside the call, on it.
@@ -346,6 +351,7 @@ struct LibavLogTapPipelineTests {
         // libav's real level: other suites' live pipelines come and go, and all of them go through the same count,
         // so while this start's window is open it cannot be anything else.
         #expect(av_log_get_level() == AV_LOG_VERBOSE, "the first seconds of a live start are not at VERBOSE")
+        _ = scope.forward()   // the ring is the process's: make room, whatever other pipelines left in it
         libavLog(AV_LOG_WARNING, "%s", from: h264.pointer, marker)
         #expect(seen.values.contains("[h264] \(marker)"), "libav's callback did not hand the line to the process's tap: \(seen.values.suffix(5))")
     }
