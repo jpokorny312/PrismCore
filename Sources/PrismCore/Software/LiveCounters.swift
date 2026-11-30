@@ -79,14 +79,3 @@ public struct LiveCounters: Sendable, Equatable {
     /// has counted anything.
     public static let zero = LiveCounters()
 }
-
-extension SoftwarePlaybackPipeline {
-
-    /// The counters of a live pipeline (`LiveCounters`); zeros for a film.
-    ///
-    /// **The API skeleton returns zeros for everything**: the counting (written on the
-    /// feed queue, published under a lock like `pendingVideoBytes`, read from any
-    /// thread) is the behaviour that fills it in, in a later change. A host can build
-    /// against the shape now.
-    public var liveCounters: LiveCounters { .zero }
-}

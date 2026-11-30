@@ -242,6 +242,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         heldPictures?.footprintBytes ?? 0
     }
 
+    /// The counters of a live pipeline (`LiveCounters`): what it counted about its
+    /// sound and about the reader standing still for the picture while the sound
+    /// wanted more. Written on the feed queue and published under a lock of their
+    /// own like `pendingVideoBytes`, so it is readable from any thread, at any time,
+    /// without waiting for the network. **A read starts the window of
+    /// `audioAheadMinMilliseconds` over.** All zeros for a film, which counts
+    /// nothing and takes no lock for it.
+    public var liveCounters: LiveCounters {
+        counterGauge?.read() ?? .zero
+    }
+
     /// Master-clock time, i.e. the presentation time being rendered. On the
     /// source's own axis (the pipeline never rebases timestamps to zero).
     public var currentTime: CMTime {
@@ -388,6 +399,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private let startGate: LiveStartGate?
     /// Live only: the decoded-picture numbers the host may read. `nil` for a film.
     private let heldPictures: HeldPictureGauge?
+    /// Live only: what the pipeline counted about its sound and its reader
+    /// (`liveCounters`), counting on `timing.now`. `nil` for a film.
+    private let counterGauge: LiveCounterGauge?
     /// Time, behind a seam: the gate's timer and the feed loop's sleep.
     private let timing: Timing
 
@@ -523,6 +537,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// the start gate - what decides which cap a picture packet is set aside at
     /// (`decodedQueueIsFull`). Feed-queue state, written by `pump()` alone.
     private var clockIsHeld = false
+    /// Live only: what the last report to the counters said about the reader
+    /// (`noteReaderHeld`), so that the counters' lock is taken only when the
+    /// answer changes. Feed-queue state.
+    private var reportedHeldByVideoCap = false
+    private var reportedDeferredLimitHit = false
     private var pendingAudio: [CMSampleBuffer] = []
     /// Set while the system reports memory pressure: the pending window
     /// shrinks to the minimum that still decouples the renderers, and the
@@ -632,6 +651,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         self.videoDepthSetting = live.map { max(1, $0.videoDepth) } ?? pacing.videoDepth
         self.startGate = live.map { LiveStartGate(tuning: $0.gate) }
         self.heldPictures = live == nil ? nil : HeldPictureGauge()
+        self.counterGauge = live == nil ? nil : LiveCounterGauge(now: timing.now)
         // A film's queue is the switched-off one, and its feed loop never asks it anything.
         self.deferredVideo = DeferredVideoQueue(live == nil ? .off : pacing.deferredVideo)
         self.videoSink = videoSink
@@ -1316,8 +1336,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// picture gauge — and how many times it has taken a lock of its own: a
     /// film has none and takes none, which is what a test of the film path asks.
     var liveMachineryForTesting: (exists: Bool, lockAcquisitions: Int) {
-        (startGate != nil || heldPictures != nil,
-         (startGate?.acquisitions ?? 0) + (heldPictures?.acquisitions ?? 0))
+        (startGate != nil || heldPictures != nil || counterGauge != nil,
+         (startGate?.acquisitions ?? 0) + (heldPictures?.acquisitions ?? 0) + (counterGauge?.acquisitions ?? 0))
     }
 
     /// The compressed picture packets set aside right now, counted on the feed
@@ -1599,7 +1619,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 let audioDepth = underMemoryPressure ? min(8, pacing.audioDepth) : pacing.audioDepth
                 let videoWantsMore = videoDecoder != nil && pendingVideo.count < videoDepth
                 let audioWantsMore = audioDecoder != nil && pendingAudio.count < audioDepth
-                guard videoWantsMore || audioWantsMore || reachedEOF || holding else { pauseFeedLoop(); return }
+                guard videoWantsMore || audioWantsMore || reachedEOF || holding else {
+                    noteReaderHeld(byVideoCap: false, byDeferredLimit: false)
+                    pauseFeedLoop()
+                    return
+                }
 
                 // The bound on "read for whoever is still hungry": one stream's
                 // queue may run ahead of its depth while we chase the other, but
@@ -1609,6 +1633,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 let audioCapped = pendingAudio.count >= audioDepth * pacing.hardCapMultiplier
 
                 if reachedEOF {
+                    noteReaderHeld(byVideoCap: false, byDeferredLimit: false)
                     // Live only: what is still set aside is decoded, in order, before the
                     // decoder is asked for its tail - the tail ends the stream.
                     if !deferredVideo.isEmpty { return }
@@ -1638,10 +1663,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // (`readerMayPassTheVideoCap`); only when they have not does it stop here.
                 if (videoCapped || audioCapped) && !holding {
                     if !readerMayPassTheVideoCap(videoCapped: videoCapped, audioWantsMore: audioWantsMore) {
+                        let heldByCap = live != nil && videoCapped && audioWantsMore
+                        noteReaderHeld(byVideoCap: heldByCap, byDeferredLimit: heldByCap && deferredVideo.isOn)
                         pauseFeedLoop()
                         return
                     }
                 }
+                noteReaderHeld(byVideoCap: false, byDeferredLimit: false)
 
                 try readAndDecodeOnePacket()
             }
@@ -1674,6 +1702,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             audioSink.enqueue(delivered)
             pendingAudio.removeFirst()
             let end = Self.presentationEnd(of: delivered)
+            // Before the horizon below moves: the counters measure against the previous one.
+            if live != nil { noteAudioEnqueued(delivered, end: end) }
             if end.isValid, !lastEnqueuedAudioEnd.isValid || end > lastEnqueuedAudioEnd {
                 lastEnqueuedAudioEnd = end
             }
@@ -1699,8 +1729,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             // Every place that drops the decoded pictures does it because the position
             // they belong to is gone - a flush, a seek, a rewind for a track switch, the
             // teardown - and the pictures set aside belong to the same position: they
-            // are freed with them, never decoded after it.
+            // are freed with them, never decoded after it. The reader starts afresh,
+            // too: an episode of it standing still ends here.
             releaseDeferredVideo()
+            noteReaderHeld(byVideoCap: false, byDeferredLimit: false)
         }
     }
 
@@ -1832,6 +1864,45 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private func releaseDeferredVideo() {
         guard !deferredVideo.isEmpty else { return }
         deferredVideo.releaseAll()
+    }
+
+    /// Live only: tell the counters what this pass of the feed loop did about the reader
+    /// (`LiveCounters.heldByVideoCap`, `deferredLimitHit`) - taken only when the answer
+    /// changes, so that the counters' lock is not taken once per pass.
+    private func noteReaderHeld(byVideoCap: Bool, byDeferredLimit: Bool) {
+        guard let counterGauge,
+              byVideoCap != reportedHeldByVideoCap || byDeferredLimit != reportedDeferredLimitHit
+        else { return }
+        reportedHeldByVideoCap = byVideoCap
+        reportedDeferredLimitHit = byDeferredLimit
+        counterGauge.readerHeld(byVideoCap: byVideoCap, byDeferredLimit: byDeferredLimit)
+    }
+
+    /// Live only: an audio buffer is with the audio renderer; the counters measure it
+    /// against the one before it (`lastEnqueuedAudioEnd`, which has not moved yet) and
+    /// against the clock, if it runs.
+    private func noteAudioEnqueued(_ delivered: CMSampleBuffer, end: CMTime) {
+        guard let counterGauge else { return }
+        let start = CMSampleBufferGetPresentationTimeStamp(delivered)
+        guard start.isValid, end.isValid else { return }
+        let clock = timeline.currentTime
+        counterGauge.audioEnqueued(
+            start: CMTimeGetSeconds(start),
+            end: CMTimeGetSeconds(end),
+            previousEnd: lastEnqueuedAudioEnd.isValid ? CMTimeGetSeconds(lastEnqueuedAudioEnd) : nil,
+            clock: timeline.rate > 0 && clock.isValid ? CMTimeGetSeconds(clock) : nil
+        )
+    }
+
+    /// Live only: a packet the demuxer flagged corrupt (a transmission error), by stream.
+    private func noteCorruptFlag(_ packet: UnsafeMutablePointer<AVPacket>) {
+        guard let counterGauge, (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0 else { return }
+        let stream = Int32(packet.pointee.stream_index)
+        if stream == videoStreamIndex {
+            counterGauge.corruptPacket(video: true)
+        } else if stream == audioStreamIndex {
+            counterGauge.corruptPacket(video: false)
+        }
     }
 
     /// Live only: the feed loop has come round with nothing to read. AVFoundation
@@ -2077,6 +2148,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
         try FFmpegError.check(readResult, "av_read_frame")
         defer { av_packet_unref(packet) }
+        if live != nil { noteCorruptFlag(packet) }
 
         // The duration is knowledge, not a constant: the header may not have
         // carried one at `load`, and libavformat can learn it later. While the
@@ -2243,8 +2315,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         audioSink.stopRequestingSamples()
         timeline.setRate(0, time: timeline.currentTime)
         // Live only: the picture packets set aside will not be decoded now - the session
-        // is over.
+        // is over - and an episode of the reader standing still ends with it.
         releaseDeferredVideo()
+        noteReaderHeld(byVideoCap: false, byDeferredLimit: false)
         failureError = error
         setState(.failed)
     }

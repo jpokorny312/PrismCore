@@ -85,6 +85,41 @@ source-compatible.)
   on a phone. Four tests of `LiveGateTests` that pin the old stop at the caps run with
   the queue switched off.
 
+- **`SoftwarePlaybackPipeline.liveCounters` counts: whether the app or the source made the
+  sound drop out, and whether the reader stood still for the picture (fast player, B0.4
+  and B0.5).** The accessor and the `LiveCounters` struct came with the API skeleton
+  and read zeros; now a **live** pipeline counts, on the feed queue, in a plain value
+  (`LiveCounterBook`: no clock, no lock; the time is an argument) that a small class
+  (`LiveCounterGauge`) publishes under a lock of its own, as `HeldPictureGauge` does for
+  `pendingVideoBytes` - so a host reads it from any thread without waiting for the
+  network - on the pipeline's own time source (`Timing.now`, injectable). A film has no
+  gauge, takes no lock and reads `.zero`. Counting only: nothing the pipeline does
+  depends on a number.
+
+  - `audioGaps` / `audioGapMilliseconds`: an audio buffer handed to the renderer starts
+    behind the running clock *after the sound has been in time at least once*;
+    consecutive late buffers are one gap, and the milliseconds are the part that lay
+    behind the clock. The run of late buffers a start leaves behind the clock is
+    `LiveEvent.audioLate`'s and is not counted again.
+  - `audioAheadMinMilliseconds`: the lowest lead of the sound over the clock (the end of
+    the buffer handed over before, minus the clock) since the host last read it; **a
+    read starts the window over**; `0` when nothing was measured.
+  - `audioJumps`: a buffer starts more than 100 ms from the end of the one before it.
+  - `corruptVideoPackets` / `corruptAudioPackets`: packets the demuxer flagged
+    `AV_PKT_FLAG_CORRUPT` (its MPEG-TS demuxer does that for a continuity error), per
+    selected stream.
+  - `heldByVideoCap` and `deferredLimitHit`, **two separate counters, each with its
+    milliseconds**: episodes, not passes. The first is the reader stopping because the
+    decoded pictures are at their cap while the sound wants more; the second is the
+    same stop with the set-aside pictures (`DeferredVideoQueue`) switched on and at
+    their bound. An episode that is still open counts up to the moment of the read.
+
+  *What is not shown.* The counters were driven with a transport stream made at test
+  time (one transport packet with a wrong continuity counter, the sound moved behind
+  the picture, a clock moved by hand) and with the book on its own; nothing ran on a
+  device or on a real channel, so how large the numbers are on a channel that drops out,
+  and what the app does with them, is not known from here.
+
 - **A software path that can start and run a live source: the start gate, `play()` and
   `pause()` from the caller's thread, the hold, the feed loop's sleep, `LiveEvent`s and
   the readable sizes (part 2 of 2: the start and the feed loop).** Additive, behind the
