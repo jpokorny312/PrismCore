@@ -159,13 +159,17 @@ public enum LiveEvent: Sendable, Equatable {
     /// like it does for every other event.
     case libavMessage(level: Int32, text: String)
 
-    /// What the first picture the decoder produced says about its fields, read off
-    /// the decoded frame before anything is done with it: `interlaced` is
+    /// What the first picture the decoder produced says about its fields and its size,
+    /// read off the decoded frame before anything is done with it: `interlaced` is
     /// libavcodec's `AV_FRAME_FLAG_INTERLACED`, `topFieldFirst` its
-    /// `AV_FRAME_FLAG_TOP_FIELD_FIRST`. It decides whether a channel the probe calls
-    /// "field unknown" really is interlaced. **A measurement only**: nothing is
-    /// decided on it. Once per start, right after `firstPictureDecoded`.
-    case firstPictureFields(interlaced: Bool, topFieldFirst: Bool)
+    /// `AV_FRAME_FLAG_TOP_FIELD_FIRST`, `width` and `height` the frame's own - **after
+    /// cropping** (`AVFrame.width` and `.height`: a 1080-line picture coded as 1088 lines
+    /// is 1080). The size is what really plays: a stream the probe could not measure
+    /// reports 0x0 until a picture comes, and the host's rule on the size can only run
+    /// on this. The fields decide whether a channel the probe calls "field unknown"
+    /// really is interlaced. **A measurement only**: nothing is decided on it here.
+    /// Once per start, right after `firstPictureDecoded`.
+    case firstPictureFields(interlaced: Bool, topFieldFirst: Bool, width: Int, height: Int)
 
     /// What the first video packet the decoder was given held: `key` is
     /// libavformat's keyframe flag on it; `idr`, `sps` and `pps` are what its bytes
@@ -189,10 +193,17 @@ public enum LiveEvent: Sendable, Equatable {
     /// for a stream the SPS calls progressive, and for a decoder that was never on
     /// the hardware.
     ///
+    /// `width` and `height` are the picture size **the same SPS states**, after its cropping
+    /// rectangle (`frame_cropping_flag`; the offsets are in units of two lines or four for
+    /// field coding, as the standard has it) - what the first picture will measure, known
+    /// before it exists, so that a host's rule on the size does not have to wait for it
+    /// (compare `firstPictureFields`, which carries the size of the picture itself). `nil`
+    /// when the SPS names a size that makes no picture (a cropping that leaves nothing).
+    ///
     /// H.264 only, live only. Said once per start, **after `firstAccessUnit` and before
     /// the first picture** (the SPS is the decoder's extradata, or - when the probe found
     /// none - the one in the packet the join starts on, read before that packet is
     /// decoded). **Not said** when no SPS could be read or understood: the route is then
     /// what it always was.
-    case routedByParameterSets(interlacedCoding: Bool, hardwareOff: Bool)
+    case routedByParameterSets(interlacedCoding: Bool, hardwareOff: Bool, width: Int?, height: Int?)
 }
