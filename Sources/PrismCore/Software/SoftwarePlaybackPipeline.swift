@@ -1949,7 +1949,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             if decodedQueueIsFull(clockIsHeld: clockIsHeld) { return }
             guard let packet = deferredVideo.popFirst() else { return }
             defer { deferredVideo.free(packet) }
-            try videoDecoder?.decode(packet, emit: acceptVideo)
+            // Through the one decode place (`decodeVideoPacket`): a decoder reopened after a
+            // hardware failure on a packet set aside asks for its rejoin here too, and the
+            // branch above frees what is left behind it on the next turn.
+            try decodeVideoPacket(packet)
         }
     }
 
