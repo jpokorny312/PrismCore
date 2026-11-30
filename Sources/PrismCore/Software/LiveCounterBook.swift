@@ -32,6 +32,15 @@ import Foundation
 ///   also one of `deferredLimitHit`. It ends with the first pass that does not
 ///   stop for that reason. The milliseconds add up the episodes, and an episode
 ///   that is still open counts up to the moment of the read.
+/// - **`deferredPackets` / `deferredPeakKiB` / `deferredPeakMilliseconds`**: the
+///   compressed pictures set aside (`DeferredVideoQueue`), all three **window values**.
+///   The first counts the packets put at the queue's back since the last read. The
+///   peaks are the most the queue held since then - its bytes in KiB, **rounded up**
+///   (any content reads at least `1`, an empty queue `0`), and the stream time between
+///   its oldest and newest packet in milliseconds. A read starts the window over with
+///   the peaks at **the level the queue stands at that moment**, not at `0`: a queue
+///   that keeps holding shows its level in every window, and a window in which nothing
+///   was set aside and the queue is empty reads `0`, `0`, `0`.
 struct LiveCounterBook {
 
     /// A buffer further than this from the end of the one before it is a jump.
@@ -46,6 +55,13 @@ struct LiveCounterBook {
     private var limitSince: UInt64?
     private var heldNanoseconds: UInt64 = 0
     private var limitNanoseconds: UInt64 = 0
+    // The pictures set aside: how many in this window, where the queue stands (as it last
+    // said) and the most it held in this window.
+    private var setAsideInWindow = 0
+    private var queueBytes = 0
+    private var queueSpanSeconds = 0.0
+    private var peakBytes = 0
+    private var peakSpanSeconds = 0.0
 
     /// An audio buffer is being handed to the audio renderer.
     /// - Parameters:
@@ -117,8 +133,19 @@ struct LiveCounterBook {
         }
     }
 
-    /// What has been counted, as of `now`. Starts the window of
-    /// `audioAheadMinMilliseconds` over.
+    /// The queue of picture packets set aside changed: a packet was put at its back
+    /// (`packetAdded`), or packets left it (decoded, or freed by a release). `bytes` and
+    /// `spanSeconds` are what it holds **after** the change - a release says `0`, `0`.
+    mutating func setAsideQueueChanged(bytes: Int, spanSeconds: Double, packetAdded: Bool) {
+        if packetAdded { setAsideInWindow += 1 }
+        queueBytes = bytes
+        queueSpanSeconds = spanSeconds
+        peakBytes = Swift.max(peakBytes, bytes)
+        peakSpanSeconds = Swift.max(peakSpanSeconds, spanSeconds)
+    }
+
+    /// What has been counted, as of `now`. Starts the windows of
+    /// `audioAheadMinMilliseconds` and of the pictures set aside over.
     mutating func read(at now: UInt64) -> LiveCounters {
         var result = counted
         result.audioGapMilliseconds = Int((gapSeconds * 1000).rounded())
@@ -127,7 +154,14 @@ struct LiveCounterBook {
         let openLimit = limitSince.map { now >= $0 ? now - $0 : 0 } ?? 0
         result.heldByVideoCapMilliseconds = Int((heldNanoseconds + openHeld) / 1_000_000)
         result.deferredLimitHitMilliseconds = Int((limitNanoseconds + openLimit) / 1_000_000)
+        result.deferredPackets = setAsideInWindow
+        result.deferredPeakKiB = (Swift.max(0, peakBytes) + 1023) / 1024
+        result.deferredPeakMilliseconds = Int((peakSpanSeconds * 1000).rounded())
         aheadMinimum = nil
+        // The next window opens where the queue stands now.
+        setAsideInWindow = 0
+        peakBytes = queueBytes
+        peakSpanSeconds = queueSpanSeconds
         return result
     }
 }
@@ -170,8 +204,20 @@ final class LiveCounterGauge: @unchecked Sendable {
         locked { book.readerHeld(byVideoCap: byVideoCap, byDeferredLimit: byDeferredLimit, at: moment) }
     }
 
-    /// The counters as they stand; starts the window of `audioAheadMinMilliseconds`
-    /// over (`LiveCounters`).
+    func setAsideQueueChanged(bytes: Int, spanSeconds: Double, packetAdded: Bool) {
+        locked { book.setAsideQueueChanged(bytes: bytes, spanSeconds: spanSeconds, packetAdded: packetAdded) }
+    }
+
+    /// What a `DeferredVideoQueue` calls after every change, to be counted here: one lock
+    /// per packet set aside, per packet decoded out of the queue and per release.
+    var queueObserver: DeferredVideoQueue.Observer {
+        { [self] bytes, spanSeconds, packetAdded in
+            setAsideQueueChanged(bytes: bytes, spanSeconds: spanSeconds, packetAdded: packetAdded)
+        }
+    }
+
+    /// The counters as they stand; starts the windows of `audioAheadMinMilliseconds` and
+    /// of the pictures set aside over (`LiveCounters`).
     func read() -> LiveCounters {
         let moment = now()
         return locked { book.read(at: moment) }

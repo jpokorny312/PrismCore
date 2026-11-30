@@ -266,6 +266,76 @@ struct PumpDeferralTests {
         #expect(pipeline.state != .failed, "failed: \(String(describing: pipeline.failureError))")
     }
 
+    // MARK: - The counters of what is set aside
+
+    /// The three numbers of the pictures set aside, in the order of `LiveCounters`.
+    private func setAside(_ counted: LiveCounters) -> [Int] {
+        [counted.deferredPackets, counted.deferredPeakKiB, counted.deferredPeakMilliseconds]
+    }
+
+    @Test("The pictures set aside are counted once each; the queue's peaks cover the window a read closes, the next window opens at the level the queue stands at, and a release brings that level to zero")
+    func testThePicturesSetAsideAreCountedWithThePeaksOfTheQueue() throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        // The channel of the test above: the sound 0.8 s behind its picture and the decoded pictures capped
+        // at three (by their bytes), so every picture the reader reads on its way to the sound - and
+        // after it, while the sound wants more - waits compressed. No renderer is played out until a step says so.
+        let stream = try channel(lag: 0.8)
+        let frameBytes = try pictureBytes(of: stream, teardown)
+        let ledger = PacketLedger()
+        let rig = try tuneIn(stream, live: tuning(), ledger: ledger, maxPendingVideoBytes: 3 * frameBytes, teardown)
+        let pipeline = rig.pipeline
+        /// What the three numbers must say when `packets` were set aside in a window in which the queue
+        /// held at most `level`: the packets, the KiB rounded up, the milliseconds.
+        func said(_ packets: Int, _ level: (count: Int, bytes: Int, spanSeconds: Double)) -> [Int] {
+            [packets, (level.bytes + 1023) / 1024, Int((level.spanSeconds * 1000).rounded())]
+        }
+
+        // --- 1. The reader has read on to the sound's cap and stands: each picture it set aside is one count
+        // (the ledger counts the copies), and the queue has only grown, so its level now is its peak.
+        let top = pipeline.deferredVideoForTesting
+        try #require(rig.audio.queued.count == rig.audio.capacity, "the sound did not fill its renderer: the reader's stop is not the sound's")
+        try #require(top.count >= 4 && top.bytes > 1024 && top.spanSeconds > 0.1,
+                     "too little was set aside to tell the numbers apart: \(top)")
+        try #require(ledger.copies == top.count, "pictures have left the queue already: \(ledger.copies) copies, \(top.count) held")
+        #expect(setAside(pipeline.liveCounters) == said(top.count, top))
+        // --- 2. That read opened the next window where the queue stands: nothing set aside in it, the same peaks.
+        #expect(setAside(pipeline.liveCounters) == said(0, top), "a queue that keeps holding shows its level")
+
+        // --- 3. The sound is played out and the reader goes on: it passes the pictures' cap again and sets
+        // more aside while the picture renderer is full, so the queue only grows. The packets are those
+        // since the last read, and the peak is the new top.
+        try #require(rig.video.queued.count == rig.video.capacity, "the picture renderer is not full: the loop would decode from the queue as it grows")
+        rig.audio.playOut()
+        settle(pipeline)
+        let grown = pipeline.deferredVideoForTesting
+        let added = ledger.copies - top.count
+        try #require(added > 0, "the reader did not go on")
+        try #require(grown.count == top.count + added, "pictures left the queue as it grew: \(top) then \(grown) with \(added) added")
+        #expect(setAside(pipeline.liveCounters) == said(added, grown))
+
+        // --- 4. The pictures are played out and the loop decodes from the queue: its level falls, and nothing
+        // is set aside (the sound is full again). The window that saw the fall has the level it opened at as
+        // its peak ...
+        let copiesWhenStanding = ledger.copies
+        rig.video.playOut()
+        settle(pipeline)
+        let lower = pipeline.deferredVideoForTesting
+        try #require(lower.count > 0 && lower.count < grown.count && lower.bytes < grown.bytes && lower.spanSeconds < grown.spanSeconds,
+                     "the queue did not fall, or fell to nothing: \(grown) then \(lower)")
+        try #require(ledger.copies == copiesWhenStanding, "the reader set pictures aside while the sound was full")
+        #expect(setAside(pipeline.liveCounters) == said(0, grown), "the peak is the most the queue held, not where it stands")
+        // ... and the next one opens at the level after the fall.
+        #expect(setAside(pipeline.liveCounters) == said(0, lower), "the window opened at the level the queue stood at")
+
+        // --- 5. A release: the stop frees what is set aside. The window that saw it has the level it opened
+        // at as its peak; after it the queue is empty, and so is the next window.
+        pipeline.stop()
+        try #require(pipeline.deferredVideoForTesting.count == 0, "the stop did not free the queue")
+        #expect(setAside(pipeline.liveCounters) == said(0, lower), "the window that saw the release keeps the level it opened at")
+        #expect(setAside(pipeline.liveCounters) == [0, 0, 0], "after the release the queue is empty")
+    }
+
     @Test("The pictures come out in the order they were read, none lost and none twice - the same as without the queue")
     func testThePicturesStayInOrderNoneLostNoneDoubled() throws {
         let teardown = Teardown()

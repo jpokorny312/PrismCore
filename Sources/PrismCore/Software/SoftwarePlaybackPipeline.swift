@@ -651,9 +651,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         self.videoDepthSetting = live.map { max(1, $0.videoDepth) } ?? pacing.videoDepth
         self.startGate = live.map { LiveStartGate(tuning: $0.gate) }
         self.heldPictures = live == nil ? nil : HeldPictureGauge()
-        self.counterGauge = live == nil ? nil : LiveCounterGauge(now: timing.now)
+        let counterGauge = live == nil ? nil : LiveCounterGauge(now: timing.now)
+        self.counterGauge = counterGauge
         // A film's queue is the switched-off one, and its feed loop never asks it anything.
-        self.deferredVideo = DeferredVideoQueue(live == nil ? .off : pacing.deferredVideo)
+        // A live one tells the counters what it holds after every change (`LiveCounters.deferredPackets`...).
+        self.deferredVideo = DeferredVideoQueue(
+            live == nil ? .off : pacing.deferredVideo, observer: counterGauge?.queueObserver)
         self.videoSink = videoSink
         self.audioSink = audioSink
         self.timeline = timeline

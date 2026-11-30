@@ -113,6 +113,20 @@ source-compatible.)
     decoded pictures are at their cap while the sound wants more; the second is the
     same stop with the set-aside pictures (`DeferredVideoQueue`) switched on and at
     their bound. An episode that is still open counts up to the moment of the read.
+  - `deferredPackets` / `deferredPeakKiB` / `deferredPeakMilliseconds`: what the
+    set-aside pictures did in a channel, **three window values like
+    `audioAheadMinMilliseconds`** (they cover the time since the host last read
+    `liveCounters`; a read starts the window over). `deferredPackets` counts the
+    compressed picture packets put at the queue's back; the two peaks are the most the
+    queue held in the window, its bytes in KiB **rounded up** (any content reads at
+    least `1`) and the stream time between its oldest and newest packet in milliseconds
+    (the span the 4 s bound is asked of). A new window's peaks start **at the level the
+    queue stands at when the read is made**, not at `0`, so a queue that keeps holding
+    shows its level in every window; a window in which nothing was set aside and the
+    queue is empty reads `0`, `0`, `0`; a flush, a seek, the stop or an error frees the
+    queue and leaves the level at `0` for the window after it. `DeferredVideoQueue` tells
+    the gauge after each change (a packet put in, taken out, everything released) what it
+    holds - one lock of the gauge's own per packet - and a film's queue has no observer.
 
   *What is not shown.* The counters were driven with a transport stream made at test
   time (one transport packet with a wrong continuity counter, the sound moved behind
