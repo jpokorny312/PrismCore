@@ -36,9 +36,21 @@ public enum GateOpener: Sendable, Equatable {
 /// absence is all the host has to go on there: see `skippedPackets` and
 /// `audioLate`.
 ///
-/// The last kind, `decoderFellBackToCPU`, is not part of that order: it comes
-/// when a hardware decode fails, which can be at any time after the first
-/// picture, and at most once per start.
+/// `decoderFellBackToCPU` is not part of that order: it comes when a hardware
+/// decode fails, which can be at any time after the first picture, and at most
+/// once per start.
+///
+/// **What a start tells about itself, beyond its moments** (all live only, like
+/// every event): `firstAccessUnit` (what the first packet the decoder was given
+/// held), `firstPictureFields` (what the first decoded picture says about its
+/// fields), `hardwareRefused` (VideoToolbox was asked for and the pictures came
+/// in software), `hardwareRetried` (VideoToolbox failed on the first picture and
+/// was opened once more), `skippedWaitingForParameterSets` (keyframes the join
+/// passed over because the stream carried no parameter sets in them) and
+/// `libavMessage` (what libavcodec and libavformat say about the stream, for the
+/// host's log). They are measurements for the log: nothing in the pipeline waits
+/// for the host to read them, and a host that ignores them loses a diagnosis and
+/// nothing else.
 public enum LiveEvent: Sendable, Equatable {
     /// The first video packet the demuxer handed on that a decoder can start
     /// from: one libavformat flags as a keyframe (an IDR, or an I picture with
@@ -101,4 +113,66 @@ public enum LiveEvent: Sendable, Equatable {
     /// fallback. It is reported after the CPU decoder is open, from the feed
     /// queue, and not tied to the order of the events above.
     case decoderFellBackToCPU(code: Int32)
+
+    /// The join passed over `count` keyframe packets because they did not carry the
+    /// parameter sets the decoder needs (SPS and PPS; VPS too for HEVC), in a stream
+    /// whose probe found none either (no extradata: the analysis ended before the
+    /// first parameter sets came, which is what a channel joined mid-GOP does).
+    /// A decoder started on such a packet is started blind: VideoToolbox cannot set
+    /// itself up, and the CPU decoder rejects what follows. These packets are part
+    /// of `skippedPackets.video` too; this says how many of those were keyframes.
+    ///
+    /// Reported once, **when the video join ends** - at the first packet that does
+    /// carry them, or when the wait for them ran out and the load failed with
+    /// `SoftwarePlaybackPipeline.Failure.noParameterSets` (the event comes first).
+    /// **Not reported when there was nothing to wait for**: a stream whose probe
+    /// found its parameter sets, a codec that has none in the bitstream, and every
+    /// source whose first keyframe packet carried them - which is most.
+    case skippedWaitingForParameterSets(count: Int)
+
+    /// VideoToolbox failed on the first picture of the stream - before any picture
+    /// had come out - and the decoder opened it **once more** instead of giving it
+    /// up (`code` is libavcodec's error of the call that failed, as for
+    /// `decoderFellBackToCPU`). The decoder starts again at the next keyframe that
+    /// carries what a decoder needs (the join is armed again). Once per start at
+    /// most, and only inside the start budget (`LiveTuning.startBudgetMilliseconds`):
+    /// a failure that comes too late to be retried is `decoderFellBackToCPU` at once.
+    /// A second failure is `decoderFellBackToCPU` as before.
+    case hardwareRetried(code: Int32)
+
+    /// The video decoder was **opened with VideoToolbox** and its first picture came
+    /// in **software** (`pixelFormat` is libavutil's name for it, `"yuv420p"`):
+    /// libavcodec refused the hardware without an error (its `get_format` falls back
+    /// to the software format when the hardware cannot be set up), so no fall back
+    /// was reported and the route silently became the CPU's - one thread, no
+    /// deinterlacing. Once per start, from the feed queue, after the picture was
+    /// made. Not reported for a decoder that was never on the hardware, nor for one
+    /// whose first picture came from the hardware.
+    case hardwareRefused(pixelFormat: String)
+
+    /// A message libavcodec or libavformat logged about the stream (`level` is its
+    /// `AV_LOG_*` level, `text` one line with no address, host, path or token in it;
+    /// the tap that makes them drops every line that has one). At most a dozen per
+    /// start, identical consecutive lines collapsed. From whichever thread libav
+    /// logged on, **never** from inside libav's callback: the host's closure runs
+    /// like it does for every other event.
+    case libavMessage(level: Int32, text: String)
+
+    /// What the first picture the decoder produced says about its fields, read off
+    /// the decoded frame before anything is done with it: `interlaced` is
+    /// libavcodec's `AV_FRAME_FLAG_INTERLACED`, `topFieldFirst` its
+    /// `AV_FRAME_FLAG_TOP_FIELD_FIRST`. It decides whether a channel the probe calls
+    /// "field unknown" really is interlaced. **A measurement only**: nothing is
+    /// decided on it. Once per start, right after `firstPictureDecoded`.
+    case firstPictureFields(interlaced: Bool, topFieldFirst: Bool)
+
+    /// What the first video packet the decoder was given held: `key` is
+    /// libavformat's keyframe flag on it; `idr`, `sps` and `pps` are what its bytes
+    /// say (an Annex B scan; HEVC's IDR types, SPS and PPS), all `false` for a
+    /// packet that is not Annex B (the length-prefixed H.264 of a Matroska); and
+    /// `byteCount` is its size. The packet the join starts on, once per start,
+    /// before it is decoded: it comes with `firstStartablePacket` when that packet
+    /// is the keyframe (after it), and alone for a join that does not wait for one
+    /// (`LiveTuning.skipUndecodableBeforeFirstKeyframe` off).
+    case firstAccessUnit(key: Bool, idr: Bool, sps: Bool, pps: Bool, byteCount: Int)
 }

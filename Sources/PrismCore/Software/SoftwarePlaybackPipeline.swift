@@ -122,6 +122,14 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         case noDecodableStream
         /// A renderer kept failing after being flushed and re-primed.
         case rendererFailed
+        /// A live join waited for a keyframe that carries the parameter sets (SPS and
+        /// PPS; VPS too for HEVC) and none came within `LiveTuning.parameterSetWaitMilliseconds`
+        /// of the first video packet, or within the start budget's deadline
+        /// (`LiveTuning.startBudgetMilliseconds`): the stream's probe found none either, so a
+        /// decoder started anywhere else would be started blind. **Live only.** The
+        /// real cause of "no picture", said before the host's own picture limit
+        /// reports a timeout that names none.
+        case noParameterSets
 
         public var description: String {
             switch self {
@@ -129,6 +137,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             case .notLoaded: return "load(url:) has not run"
             case .noDecodableStream: return "no decodable video or audio stream in the source"
             case .rendererFailed: return "a renderer failed repeatedly; flushing and re-priming did not recover it"
+            case .noParameterSets: return "no parameter sets in the first seconds of the picture"
             }
         }
     }
@@ -376,7 +385,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// Time, behind a seam: the gate's timer and the feed loop's sleep.
     private let timing: Timing
 
-    /// The two things this pipeline asks the clock of the world for. A seam
+    /// The things this pipeline asks the clock of the world for. A seam
     /// because a test cannot wait for a gate's 1.5 s, or measure whether a loop
     /// slept, without it; the shipping value is `real`.
     struct Timing {
@@ -384,6 +393,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         var after: (_ milliseconds: Int, _ work: @escaping @Sendable () -> Void) -> Void
         /// Sleep the calling thread for `milliseconds`.
         var pause: (_ milliseconds: Int) -> Void
+        /// The monotonic clock, in nanoseconds: `DispatchTime.now().uptimeNanoseconds`,
+        /// the clock a host takes the start of a load on (`load(probed:...loadStartedAt:)`)
+        /// and the one the start budget's deadline is kept on. A default, so that a seam
+        /// that sets only the two above (a test's) keeps the real clock.
+        var now: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
 
         static let real = Timing(
             after: { milliseconds, work in
@@ -467,6 +481,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// or a test reads it from another thread.
     private var storedSkippedVideoPackets = 0
     private var storedDroppedAudioPackets = 0
+    /// When the load began, on `timing.now`'s clock: the host's own start of it when
+    /// it gave one (`load(probed:...loadStartedAt:)`), else this pipeline's. What the
+    /// start budget's deadline is counted from. Feed-queue confined, set by `load`.
+    private var loadStartReference: UInt64 = 0
 
     /// What a live start has told the host so far (`LiveEvent`): each of these
     /// goes from `false` to `true` once, on the feed queue, and never for a film.
@@ -655,8 +673,18 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     ///   and the best stream plays, as it always did; the caller is not told
     ///   here, `selectedAudioStreamIndex` says what was chosen. `nil`: the best
     ///   stream, as for every film.
-    public func load(probed: ProbedSource, startAt: CMTime? = nil, audioStreamIndex: Int? = nil) throws {
-        try load(startAt: startAt, audioStreamIndex: audioStreamIndex) {
+    /// - Parameter loadStartedAt: **live only** - when the host began the load that
+    ///   this call is the second half of (its probe was the first), on the monotonic
+    ///   clock the pipeline reads: `DispatchTime.now().uptimeNanoseconds`. The start
+    ///   budget (`LiveTuning.startBudgetMilliseconds`) is counted from it, because
+    ///   the host's own limit for "no picture yet" is - and the probe's 2 to 2.5 s
+    ///   are inside that limit. `nil`: the budget is counted from this call. A film,
+    ///   and a tuning with no budget, ignore it.
+    public func load(
+        probed: ProbedSource, startAt: CMTime? = nil, audioStreamIndex: Int? = nil,
+        loadStartedAt: UInt64? = nil
+    ) throws {
+        try load(startAt: startAt, audioStreamIndex: audioStreamIndex, loadStartedAt: loadStartedAt) {
             if let adopted = probed.consumeContext() {
                 try adoptInput(adopted, from: probed)
             } else {
@@ -666,9 +694,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
-    private func load(startAt: CMTime?, audioStreamIndex: Int?, opening open: () throws -> Void) throws {
+    private func load(
+        startAt: CMTime?, audioStreamIndex: Int?, loadStartedAt: UInt64? = nil,
+        opening open: () throws -> Void
+    ) throws {
         try feedQueue.sync {
             guard input == nil, !stopped else { throw Failure.alreadyLoaded }
+            loadStartReference = loadStartedAt ?? timing.now()
             setState(.loading)
             do {
                 try open()
