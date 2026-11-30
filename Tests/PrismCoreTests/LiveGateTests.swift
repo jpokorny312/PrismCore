@@ -366,6 +366,54 @@ struct LiveGateTests {
         return rig
     }
 
+    /// A channel on a relay, loaded by a pipeline **whose feed queue stands still from the moment `load`
+    /// is over** (`ParkingVideoSink`), with the pipeline's default set-aside queue: the reader has read
+    /// nothing but the first picture, and `play()` reaches it so, as a `play()` does that comes before a
+    /// live source has delivered the sound. The test lets the reader go with `video.unpark()`. Until
+    /// then nothing may wait for the feed queue: not `settle`, not `pendingVideoFramesForTesting`.
+    private struct ParkedRig {
+        let pipeline: SoftwarePlaybackPipeline
+        let video: ParkingVideoSink
+        let audio: RecordingAudioSink
+        let timeline: LockedTimeline
+        let events: EventLog
+        let time: ManualTiming
+        /// How far the decoded sound reached (`LiveStartGate.snapshot.decodedAudioEnd`; invalid when there was none)
+        /// at the moment the clock started - which the event that says so does not carry. `nil` before the start.
+        let heardAtTheStart: HandedValue<CMTime?>
+    }
+
+    private func tuneInParked(
+        _ stream: TransportStreamFixture, live: LiveTuning, _ teardown: Teardown
+    ) async throws -> ParkedRig {
+        let url = try await relay(of: stream, teardown)
+        let probed = try await SourceProbe.openDetached(url: url, live: live)
+        let video = ParkingVideoSink(parksTheFeedQueue: true)
+        let audio = RecordingAudioSink()
+        let timeline = LockedTimeline()
+        let events = EventLog()
+        let time = ManualTiming()
+        let heardAtTheStart = HandedValue<CMTime?>(nil)
+        let pipeline = SoftwarePlaybackPipeline(
+            videoSink: video, audioSink: audio, timeline: timeline,
+            allowHardwareDecode: false, live: live, timing: time.timing
+        )
+        pipeline.onLiveEvent = { [weak pipeline] event in
+            events.record(event)
+            // Said after the clock started and with no lock held: what the gate had in hand is what started it.
+            guard case .clockStarted = event, let gate = pipeline?.startGateForTesting,
+                  heardAtTheStart.get() == nil else { return }
+            heardAtTheStart.set(gate.snapshot.decodedAudioEnd)
+        }
+        teardown.add { pipeline.stop() }
+        // Runs first: a parked feed queue would keep `stop()` waiting.
+        teardown.add { video.unpark() }
+        try pipeline.load(probed: probed)
+        return ParkedRig(
+            pipeline: pipeline, video: video, audio: audio, timeline: timeline, events: events, time: time,
+            heardAtTheStart: heardAtTheStart)
+    }
+
     /// The renderers play out what they hold and ask for more, `rounds` times —
     /// what a clock that runs does to their queues.
     private func drain(_ rig: Rig, rounds: Int) {
@@ -503,6 +551,10 @@ struct LiveGateTests {
 
     private func isClockStart(_ event: LiveEvent) -> Bool {
         if case .clockStarted = event { return true } else { return false }
+    }
+
+    private func isAudioLate(_ event: LiveEvent) -> Bool {
+        if case .audioLate = event { return true } else { return false }
     }
 
     // MARK: - The clock waits for the sound
@@ -661,6 +713,168 @@ struct LiveGateTests {
         try #require(poll(for: 5) { real.timeline.starts == 1 }, "the gate never opened")
         let startedAt = try #require(real.timeline.lastStartUptime)
         #expect(Double(startedAt - begun) / 1e9 >= Double(shortLimit - 10) / 1000, "the clock started before its limit")
+    }
+
+    // MARK: - The app's wait of 3500 ms
+
+    // The app builds its own `LiveTuning` and raises the gate's wait from the library's 1500 ms to 3500 ms; the rest of
+    // the gate is the library's default (margin 250 ms, 96 pictures, 128 MiB), and so is the set-aside queue. The
+    // library's own default stays at 1500 (`testTheLiveTuningCarriesTheMeasuredValuesOfItsNewFields`). The two tests
+    // below say what the library does at the app's number: for a sound that never comes, and for a sound that comes
+    // later than the old wait and sooner than the new one.
+
+    @Test("At the app's wait of 3500 ms a sound that never comes ends the hold by the timer, inside the set-aside bounds, and the stream plays on")
+    func testTheGateAtTheAppsCapStartsTheClockByTheTimerForAStreamWhoseSoundNeverComesAndTheStreamPlaysOn() async throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        // One audio PES (224 ms of sound: less than the margin) in a stream of 120 pictures: the sound track is known
+        // and its sound never covers the first picture.
+        let silent = try TransportStreamFixture.load().withAudioBehindThePicture(by: 0.5, firstAudioPES: 1, pictures: 120)
+        let cap = 3500
+        let appGate = tuning(margin: 250, maxWait: cap, holdFrames: 96, holdBytes: 128 << 20)
+
+        // --- Counter-proof: with no queue to set pictures aside in (the library before the queue), the gate's own cap
+        // of 96 pictures ends the same hold long before the wait: it is the queue that leaves the timer the last word.
+        let withoutQueue = try await tuneIn(silent, live: appGate, deferral: .off, teardown)
+        withoutQueue.pipeline.play()
+        settle(withoutQueue.pipeline)
+        #expect(withoutQueue.time.timerDelays == [cap])
+        #expect(withoutQueue.events.events.filter(isClockStart) == [.clockStarted(by: .holdCap)])
+        #expect(withoutQueue.timeline.starts == 1)
+
+        // --- The app's pipeline: the set-aside queue is on (the default)
+        let rig = try await tuneIn(silent, live: appGate, teardown)
+        let gate = try #require(rig.pipeline.startGateForTesting)
+        let anchor = try #require(gate.snapshot.anchor)
+        // The precondition: some of the sound is in hand, less than the margin asks (so a clock that did not wait
+        // would start without the rest), and the reader stands at the cap of a running clock (4 x the depth of 4).
+        try #require(gate.snapshot.decodedAudioEnd.isValid, "some sound must have come")
+        try #require(seconds(gate.snapshot.decodedAudioEnd - anchor) < 0.25)
+        try #require(rig.timeline.starts == 0)
+        try #require(rig.pipeline.pendingVideoFramesForTesting <= 16, "the reader must stand at the cap of a running clock")
+
+        rig.pipeline.play()
+        settle(rig.pipeline)
+        // Asked to play, the clock waits, and for one timer: the app's wait, not the library's 1500 ms.
+        #expect(rig.pipeline.state == .playing)
+        #expect(rig.time.timerDelays == [cap])
+        #expect(rig.timeline.starts == 0)
+        #expect(gate.snapshot.isHolding)
+        // The reader read on while the clock was held: past the 16 pictures a running clock allows, to the gate's own
+        // cap of 96 decoded pictures - and the pictures after it wait compressed, so that cap did not open the gate.
+        #expect(rig.pipeline.pendingVideoFramesForTesting == 96)
+        #expect(rig.pipeline.deferredVideoForTesting.count > 0)
+        // The hold is bounded: the compressed pictures stayed inside the queue's bounds (4 s of stream, 6 MiB), which
+        // were never reached, and the reader was never stopped by a cap. (The queue was used, or the bounds say nothing.)
+        let counted = rig.pipeline.liveCounters
+        try #require(counted.deferredPackets > 0 && counted.deferredPeakMilliseconds > 0, "the queue must have been used")
+        #expect(counted.deferredPeakMilliseconds <= 4000, "the queue held \(counted.deferredPeakMilliseconds) ms")
+        #expect(counted.deferredPeakKiB <= 6 * 1024, "the queue held \(counted.deferredPeakKiB) KiB")
+        #expect(counted.deferredLimitHit == 0)
+        #expect(counted.heldByVideoCap == 0)
+
+        // --- The timer runs out: the clock starts by it, at the first picture, and the sound is not in hand.
+        rig.time.fire(0)
+        #expect(rig.timeline.starts == 1)
+        #expect(rig.timeline.rate == 1)
+        #expect(rig.timeline.changes.last?.time == anchor)
+        #expect(!gate.snapshot.isHolding)
+        #expect(rig.events.events.filter(isClockStart) == [.clockStarted(by: .timer)])
+        #expect(seconds(gate.snapshot.decodedAudioEnd - anchor) < 0.25, "the sound did not open it")
+
+        // --- And the stream plays on: the renderers take what was held and the reader goes on to the end of the
+        // stream; nothing is left held, nothing failed, the start is said once.
+        let atTheStart = rig.video.enqueued.count
+        drain(rig, rounds: 20)
+        #expect(rig.video.enqueued.count > atTheStart)
+        #expect(rig.video.enqueued.count == 120, "every picture of the stream reached the renderer")
+        #expect(rig.pipeline.pendingVideoFramesForTesting == 0)
+        #expect(rig.pipeline.deferredVideoForTesting.count == 0)
+        #expect(rig.pipeline.state == .playing)
+        #expect(rig.pipeline.failureError == nil)
+        #expect(rig.timeline.starts == 1)
+        #expect(rig.events.events.filter(isClockStart) == [.clockStarted(by: .timer)])
+    }
+
+    @Test("A sound 2.2 s behind its picture is missed by a wait of 1500 ms, which starts the clock without it, and caught by the app's 3500 ms, which starts it by the sound")
+    func testASoundTwoPointTwoSecondsBehindIsMissedByTheLimitOf1500AndCaughtByTheCapOf3500() async throws {
+        let teardown = Teardown()
+        defer { teardown.run() }
+        // A channel whose sound comes late, in miniature: 2.2 s behind the picture of its time - later than the
+        // library's wait of 1500 ms and sooner than the app's 3500 ms.
+        let lag = 2.2
+        let channel = try TransportStreamFixture.load().withAudioBehindThePicture(by: lag)
+
+        // Wall time, by hand. A live source delivers at the pace of its own pictures, so sound that is `lag` behind
+        // its picture reaches the pipeline `lag` after that picture does - `play()` comes with the first picture - and
+        // it plays as it arrives: the margin's worth of it, which opens the gate, is here `margin` later. The gate's
+        // timer runs out when the pipeline said it would. Whichever is first happens first. The relay of these tests
+        // answers at once and has no pace, so the test keeps the time: it takes the moment the timer runs out from
+        // what the pipeline asked for (`timerDelays`), puts it against the moment the sound is here, and holds the
+        // reader (`ParkedRig`) until it is the sound's turn. What the gate then does with the two, in either order,
+        // is the library's.
+        let margin = 250
+        let soundArrives = Int(lag * 1000)
+        let soundOpensTheGate = soundArrives + margin
+        try #require(1500 < soundOpensTheGate && soundOpensTheGate < 3500, "the sound must fall between the two waits")
+
+        for (limit, opener) in [(1500, GateOpener.timer), (3500, GateOpener.audio)] {
+            let rig = try await tuneInParked(
+                channel, live: tuning(margin: margin, maxWait: limit, holdFrames: 96, holdBytes: 128 << 20), teardown)
+            let gate = try #require(rig.pipeline.startGateForTesting)
+            let anchor = try #require(gate.snapshot.anchor)
+            // The precondition: the first picture is in hand and the sound is not: something has to be waited for.
+            try #require(!gate.snapshot.decodedAudioEnd.isValid, "wait \(limit): the sound must not be in hand yet")
+            try #require(rig.timeline.starts == 0)
+
+            rig.pipeline.play()
+            try #require(gate.snapshot.isHolding, "wait \(limit): the gate must hold")
+            try #require(rig.time.timerDelays == [limit], "wait \(limit): the timer must be set for the wait")
+            let timerRunsOut = rig.time.timerDelays[0]
+
+            if timerRunsOut < soundOpensTheGate {
+                // --- The wait is over before the sound is here: the clock starts without it (the silent start) ...
+                rig.time.fire(0)
+                #expect(rig.timeline.starts == 1, "wait \(limit)")
+                #expect(rig.timeline.changes.last?.time == anchor, "wait \(limit)")
+                #expect(rig.events.events.filter(isClockStart) == [.clockStarted(by: .timer)], "wait \(limit)")
+                #expect(!gate.snapshot.decodedAudioEnd.isValid, "wait \(limit): no sound was in hand when the clock started")
+                // ... the clock runs on until the sound is here ...
+                let runOn = anchor + CMTime(value: CMTimeValue(soundArrives - timerRunsOut), timescale: 1000)
+                rig.timeline.runOn(to: runOn)
+                rig.video.unpark()
+                settle(rig.pipeline)
+                // ... and what comes is behind it: the first buffers are in the clock's past, and the renderer drops them.
+                #expect(seconds(gate.snapshot.decodedAudioEnd - anchor) >= Double(margin) / 1000, "wait \(limit): the sound did come")
+                let late = rig.audio.enqueued.prefix { end(of: $0) < runOn }.count
+                try #require(late >= 1, "wait \(limit): some of the sound is behind the clock")
+                #expect(rig.events.events.filter(isAudioLate) == [.audioLate(count: late)], "wait \(limit)")
+            } else {
+                // --- The sound is here before the wait is over: it opens the gate, and the timer finds it open.
+                rig.video.unpark()
+                settle(rig.pipeline)
+                #expect(rig.timeline.starts == 1, "wait \(limit): the clock started before its wait ran out")
+                #expect(rig.timeline.changes.last?.time == anchor, "wait \(limit)")
+                #expect(rig.events.events.filter(isClockStart) == [.clockStarted(by: .audio)], "wait \(limit)")
+                // The sound opened it as soon as it covered the margin - the first buffer that did, within an AC-3
+                // frame of 32 ms - and not when more of it was in hand ...
+                let heard = try #require(rig.heardAtTheStart.get(), "wait \(limit): the start was not seen")
+                let covered = seconds(heard - anchor)
+                #expect(covered >= Double(margin) / 1000, "wait \(limit): sound reaches \(covered) s past the picture")
+                #expect(covered < Double(margin) / 1000 + 0.04, "wait \(limit): sound reaches \(covered) s past the picture")
+                // ... and a sound that plays as it arrives is here before the wait is over only if the gate asked no more of
+                // it: one that wanted more would have been waited for past the wait, and the timer would have been first.
+                #expect(Double(soundArrives) + covered * 1000 < Double(limit), "wait \(limit): the sound that opened the gate came after it")
+                #expect(!gate.snapshot.isHolding, "wait \(limit)")
+                rig.time.fire(0)
+                #expect(rig.timeline.starts == 1, "wait \(limit): the timer finds the gate open")
+                #expect(rig.events.events.filter(isAudioLate).isEmpty, "wait \(limit): nothing of the sound was late")
+            }
+            // The two waits end differently, and each ends once.
+            #expect(rig.events.events.filter(isClockStart) == [.clockStarted(by: opener)], "wait \(limit)")
+            #expect(rig.pipeline.state == .playing, "wait \(limit)")
+            #expect(rig.pipeline.failureError == nil, "wait \(limit)")
+        }
     }
 
     // MARK: - The hold cap
