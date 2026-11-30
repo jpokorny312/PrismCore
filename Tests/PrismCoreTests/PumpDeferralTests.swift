@@ -99,10 +99,10 @@ struct PumpDeferralTests {
     /// A channel's bytes in a file, loaded by a pipeline with the channel's tuning and read as far as
     /// its caps let it (unless `parked`: then the feed queue is held still, with nothing read but the
     /// first picture, and the caller releases it with `rig.video.unpark()`). A file and not a relay
-    /// on loopback: a relay needs worker threads of its own (a listener, a connection) next to the
-    /// feed queue's, and the whole suite runs close to the limit of 64 that libdispatch has for them
-    /// - a test that needs more of them slows the others' limits down. What these tests ask of the
-    /// pump does not depend on the transport.
+    /// on loopback: a relay needs threads of its own (a listener, a connection) next to the feed
+    /// queue's, and while the whole suite runs a block put on the global queue was measured waiting
+    /// 0.5 to 2.3 s for a worker (`CallbackProbe`) - a test that asks for fewer of them leaves the
+    /// others their time. What these tests ask of the pump does not depend on the transport.
     private func tuneIn(
         _ stream: TransportStreamFixture, live: LiveTuning, deferral: DeferredVideoQueue.Settings? = nil,
         ledger: PacketLedger = PacketLedger(), maxPendingVideoBytes: Int? = nil, pressure: Bool = false,

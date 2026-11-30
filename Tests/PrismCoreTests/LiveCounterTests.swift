@@ -163,8 +163,8 @@ struct LiveCounterTests {
     }
 
     /// Run `work` on a thread of its own, not on a dispatch queue: the read that is being proved to need
-    /// no feed queue must not need a worker thread either - the whole suite runs close to the limit
-    /// libdispatch has for them, and a block queued to one can wait for seconds.
+    /// no feed queue must not need a pool worker either - while the whole suite runs, a block queued to
+    /// the global queue was measured waiting up to 2.3 s for one (`CallbackProbe`).
     private static func readOnAnotherThread(_ work: @escaping @Sendable () -> Void) {
         let thread = Thread(block: work)
         thread.start()
@@ -197,8 +197,8 @@ struct LiveCounterTests {
 
     /// A channel's bytes in a file, loaded and read as far as its caps let it, with the counters' clock in
     /// the test's hand (`live` nil is a film). `parked`: the feed queue stands still when `load` is over.
-    /// A file and not a relay on loopback: a relay takes worker threads of its own, and the whole suite
-    /// runs close to the limit libdispatch has for them (`PumpDeferralTests.tuneIn`).
+    /// A file and not a relay on loopback: a relay takes threads of its own, and the global queue is
+    /// slow to give workers while the whole suite runs (`PumpDeferralTests.tuneIn`).
     private func tuneIn(
         _ stream: TransportStreamFixture, deferral: DeferredVideoQueue.Settings = DeferredVideoQueue.Settings(),
         live: Bool = true, parked: Bool = false, _ teardown: Teardown
