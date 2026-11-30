@@ -341,9 +341,11 @@ struct PumpDeferralTests {
         let ledger: PacketLedger
     }
 
+    /// A file, not a relay: the recovery seeks the demuxer back to the playhead, which a channel's
+    /// relay (a plain 200 with no ranges) cannot do - its refused seek leaves the stream at its end.
     private func tuneInForRecovery(
         _ stream: TransportStreamFixture, ledger: PacketLedger, _ teardown: Teardown
-    ) async throws -> RecoveryRig {
+    ) throws -> RecoveryRig {
         let live = tuning()
         var pacing = SoftwarePlaybackPipeline.Pacing()
         pacing.deferredVideo = ledger.settings()
@@ -357,19 +359,19 @@ struct PumpDeferralTests {
         // A feed queue left standing inside the flush (a test that failed on its way there) must not keep
         // `stop()` waiting: this runs first.
         teardown.add { pause.release() }
-        let url = try await relay(of: stream, teardown)
-        let probed = try await SourceProbe.openDetached(url: url, live: live)
-        try pipeline.load(probed: probed)
+        let file = try stream.write()
+        teardown.add { try? FileManager.default.removeItem(at: file) }
+        try pipeline.load(url: file)
         settle(pipeline)
         return RecoveryRig(pipeline: pipeline, video: video, pause: pause, ledger: ledger)
     }
 
     @Test("A flush frees what was set aside before the renderers are flushed, and the loop sets aside afresh after it")
-    func testAFlushFreesWhatIsSetAsideBeforeTheRenderersAreFlushed() async throws {
+    func testAFlushFreesWhatIsSetAsideBeforeTheRenderersAreFlushed() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         let ledger = PacketLedger()
-        let rig = try await tuneInForRecovery(try channel(lag: 2.0), ledger: ledger, teardown)
+        let rig = try tuneInForRecovery(try channel(lag: 2.0), ledger: ledger, teardown)
         let waiting = rig.pipeline.deferredVideoForTesting.count
         try #require(waiting > 0, "nothing was set aside: the flush has nothing to free")
         let copiesBefore = ledger.copies
@@ -393,7 +395,7 @@ struct PumpDeferralTests {
     }
 
     @Test("A track switch or an offset change that rewinds the demuxer frees what was set aside, as a flush does")
-    func testARewindForANewAudioOffsetFreesWhatIsSetAside() async throws {
+    func testARewindForANewAudioOffsetFreesWhatIsSetAside() throws {
         let teardown = Teardown()
         defer { teardown.run() }
         // A file, because a channel's relay cannot be rewound (and a pipeline that cannot rewind keeps

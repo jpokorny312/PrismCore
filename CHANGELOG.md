@@ -53,6 +53,38 @@ source-compatible.)
   device, and the parts that need VideoToolbox are skipped on a machine that has none.
   Whether a real channel's failures come through these three calls is not examined.
 
+- **The live pump sets compressed pictures aside instead of stopping at its caps, so that
+  the reader reaches the sound of a channel: `DeferredVideoQueue` (fast player, B3 (a) and
+  (a3)).** In a channel's transport stream the sound sits behind the picture of its time
+  (0.74 to 0.9 s on the channel that hung); the pump stopped reading when the decoded
+  pictures were at their cap, so the reader stood in front of the sound, the audio
+  renderer ran dry and the clock - which waits for the sound - waited with it. Now a
+  **live** source's pump goes on reading while the audio wants more: a picture packet
+  that is read while the decoded queue is at its cap (or, while the start gate holds the
+  clock, at the gate's `holdFrames` / `holdBytes`) is copied (`av_packet_clone`) into a
+  queue and decoded later. The queue is bounded by 6 MiB or 4 s of stream time, whichever
+  comes first (`Pacing.deferredVideo`, `.off` switches it off); the bound is asked
+  *before* a read, a packet that was read is always kept, and at the bound the reader
+  stops as it did - **no picture packet is ever dropped**. Order is strict: what is set
+  aside is decoded before any picture packet that is read afterwards, and the copy of
+  a packet is freed after it was decoded. The queue is released (every copy freed) at a
+  flush, at a seek, at the rewind of a track switch or an audio offset, at `stop()` and
+  `deinit`, and on an error; at the end of the stream what is set aside is decoded
+  first and the decoder's tail after it. A packet the join drops (`joiningVideo`) is
+  counted in `skippedPackets` like one that was read. `LiveStartGate` is unchanged: its
+  room rule in the pump is `decodedRoom || deferralHasRoom`, so with room in the queue
+  the clock starts by the sound (`GateOpener.audio`), and with the queue full it opens by
+  its cap (`.holdCap`) as before. A film has no queue and no new state: its loop is the
+  one it was.
+
+  *What is not shown.* Everything ran on a transport stream made at test time from the
+  committed fixture (the sound moved behind the picture, the pictures timed for 50 a
+  second, 320x192 pictures with the caps set in their own sizes); nothing ran on a
+  device, on a real channel or with the real display layer, and the memory the queue
+  takes next to 1080i pictures (6 MiB of compressed picture at most) was not measured
+  on a phone. Four tests of `LiveGateTests` that pin the old stop at the caps run with
+  the queue switched off.
+
 - **A software path that can start and run a live source: the start gate, `play()` and
   `pause()` from the caller's thread, the hold, the feed loop's sleep, `LiveEvent`s and
   the readable sizes (part 2 of 2: the start and the feed loop).** Additive, behind the

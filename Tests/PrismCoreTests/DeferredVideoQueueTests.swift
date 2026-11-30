@@ -47,7 +47,8 @@ struct DeferredVideoQueueTests {
         // The originals were freed by `append`; what the queue holds must still carry its bytes.
         #expect(queue.bytes == 10 + 20 + 30 + 40 + 50 + 60)
 
-        let first = try #require(queue.popFirst())
+        let popped = queue.popFirst()
+        let first = try #require(popped)
         #expect(first.pointee.data[0] == 1, "the oldest packet leaves first")
         #expect(first.pointee.size == 10)
         queue.free(first)
@@ -103,7 +104,8 @@ struct DeferredVideoQueueTests {
         let ledger = PacketLedger()
         var queue = makeQueue(ledger)
         for tag in 1...5 { try append(&queue, size: 40, dts: Int64(tag) * 3750, tag: UInt8(tag)) }
-        let taken = try #require(queue.popFirst())
+        let poppedOne = queue.popFirst()
+        let taken = try #require(poppedOne)
         queue.free(taken)
         try #require(ledger.copies == 5 && ledger.frees == 1)
 
