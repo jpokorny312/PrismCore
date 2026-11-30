@@ -16,11 +16,15 @@ extension LiveEvent {
     static let blankedFirstAccessUnit = LiveEvent.firstAccessUnit(
         key: false, idr: false, sps: false, pps: false, byteCount: 0
     )
+    static let blankedFirstPictureFields = LiveEvent.firstPictureFields(
+        interlaced: false, topFieldFirst: false, width: 0, height: 0
+    )
 
     /// This event with the numbers of a measurement blanked (anything else as it is).
     var blanked: LiveEvent {
         switch self {
         case .firstAccessUnit: return .blankedFirstAccessUnit
+        case .firstPictureFields: return .blankedFirstPictureFields
         default: return self
         }
     }
@@ -191,4 +195,134 @@ extension TransportStreamFixture {
         }
         return try TransportStreamFixture(bytes: patched)
     }
+}
+
+// MARK: - Fixtures and decoders
+
+/// A committed fixture of the test bundle, by file name.
+func bundledFixture(_ name: String) throws -> URL {
+    let url = Bundle.module.url(forResource: "Fixtures/\(name)", withExtension: nil)
+        ?? Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures")
+    return try #require(url, "fixture \(name) missing from test bundle")
+}
+
+/// A video decoder on the first video stream of a fixture, made the way the pipeline makes one
+/// (the stream's parameters are copied, so the demuxer is closed again at once).
+func makeFixtureDecoder(
+    _ name: String,
+    allowHardware: Bool,
+    deinterlace: Bool = false,
+    live: LiveTuning?,
+    onHardwareFallback: (@Sendable (Int32) -> Void)? = nil,
+    onHardwareRetry: (@Sendable (Int32) -> Void)? = nil,
+    mayRetryHardware: (@Sendable () -> Bool)? = nil,
+    onHardwareRefused: (@Sendable (String) -> Void)? = nil
+) throws -> SoftwareVideoDecoder {
+    var input: UnsafeMutablePointer<AVFormatContext>?
+    try FFmpegError.check(avformat_open_input(&input, try bundledFixture(name).path, nil, nil), "avformat_open_input")
+    defer { avformat_close_input(&input) }
+    let context = try #require(input)
+    try FFmpegError.check(avformat_find_stream_info(context, nil), "avformat_find_stream_info")
+    let index = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+    try #require(index >= 0, "no video stream in \(name)")
+    let stream = try #require(context.pointee.streams[Int(index)])
+    return try SoftwareVideoDecoder(
+        codecpar: stream.pointee.codecpar, timeBase: stream.pointee.time_base,
+        averageFrameRate: stream.pointee.avg_frame_rate, sampleAspectRatio: stream.pointee.sample_aspect_ratio,
+        allowHardware: allowHardware, deinterlace: deinterlace, live: live,
+        onHardwareFallback: onHardwareFallback, onHardwareRetry: onHardwareRetry,
+        mayRetryHardware: mayRetryHardware, onHardwareRefused: onHardwareRefused
+    )
+}
+
+/// Feeds the video packets of a fixture to the decoder until `wanted` pictures have come out
+/// (or the file ends), and says how many did. `onPicture` is called for each, in the order they
+/// are emitted.
+@discardableResult
+func feedFixture(
+    _ name: String, to decoder: SoftwareVideoDecoder, untilPictures wanted: Int, onPicture: () -> Void = {}
+) throws -> Int {
+    var input: UnsafeMutablePointer<AVFormatContext>?
+    try FFmpegError.check(avformat_open_input(&input, try bundledFixture(name).path, nil, nil), "avformat_open_input")
+    defer { avformat_close_input(&input) }
+    let context = try #require(input)
+    try FFmpegError.check(avformat_find_stream_info(context, nil), "avformat_find_stream_info")
+    let index = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+    var packet = av_packet_alloc()
+    defer { av_packet_free(&packet) }
+    let allocated = try #require(packet)
+    var pictures = 0
+    while pictures < wanted, av_read_frame(context, allocated) >= 0 {
+        defer { av_packet_unref(allocated) }
+        guard allocated.pointee.stream_index == index else { continue }
+        try decoder.decode(allocated, emit: { _ in
+            pictures += 1
+            onPicture()
+        })
+    }
+    return pictures
+}
+
+/// Whether this machine opens H.264 on VideoToolbox in a decoder made as the pipeline makes
+/// one. The tests of the hardware are about VideoToolbox: on a machine that has none they are
+/// not run (they show as skipped), they are not made to pass.
+enum VideoToolboxAvailability {
+    static let h264: Bool = {
+        guard let decoder = try? makeFixtureDecoder("h264_aac.mkv", allowHardware: true, live: LiveTuning()) else {
+            return false
+        }
+        defer { decoder.close() }
+        return decoder.route == .videoToolboxZeroCopy
+    }()
+}
+
+/// What libavcodec says about the first picture of a fixture's video stream, **read in the
+/// test with a decoder of the test's own** on the CPU - the second reader of the same bytes: the
+/// numbers the pipeline reports are compared with these and not with a belief about the file.
+struct FirstFrameReading: Equatable {
+    let interlaced: Bool
+    let topFieldFirst: Bool
+    let width: Int
+    let height: Int
+    let pixelFormatName: String
+}
+
+func readFirstFrame(of url: URL) throws -> FirstFrameReading {
+    var input: UnsafeMutablePointer<AVFormatContext>?
+    try FFmpegError.check(avformat_open_input(&input, url.path, nil, nil), "avformat_open_input")
+    defer { avformat_close_input(&input) }
+    let context = try #require(input)
+    try FFmpegError.check(avformat_find_stream_info(context, nil), "avformat_find_stream_info")
+    let index = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+    try #require(index >= 0, "no video stream in \(url.lastPathComponent)")
+    let stream = try #require(context.pointee.streams[Int(index)])
+    let codec = try #require(avcodec_find_decoder(stream.pointee.codecpar.pointee.codec_id))
+    var decoderContext = avcodec_alloc_context3(codec)
+    defer { avcodec_free_context(&decoderContext) }
+    let decoder = try #require(decoderContext)
+    try FFmpegError.check(avcodec_parameters_to_context(decoder, stream.pointee.codecpar), "avcodec_parameters_to_context")
+    try FFmpegError.check(avcodec_open2(decoder, codec, nil), "avcodec_open2")
+    var packet = av_packet_alloc()
+    defer { av_packet_free(&packet) }
+    var frame = av_frame_alloc()
+    defer { av_frame_free(&frame) }
+    let allocatedPacket = try #require(packet)
+    let allocatedFrame = try #require(frame)
+    while av_read_frame(context, allocatedPacket) >= 0 {
+        defer { av_packet_unref(allocatedPacket) }
+        guard allocatedPacket.pointee.stream_index == index else { continue }
+        // A packet the decoder cannot use (a stream joined before its keyframe) is not the first picture.
+        guard avcodec_send_packet(decoder, allocatedPacket) >= 0 else { continue }
+        if avcodec_receive_frame(decoder, allocatedFrame) == 0 {
+            let name = av_get_pix_fmt_name(AVPixelFormat(rawValue: allocatedFrame.pointee.format)).map { String(cString: $0) }
+            return FirstFrameReading(
+                interlaced: allocatedFrame.pointee.flags & AV_FRAME_FLAG_INTERLACED != 0,
+                topFieldFirst: allocatedFrame.pointee.flags & AV_FRAME_FLAG_TOP_FIELD_FIRST != 0,
+                width: Int(allocatedFrame.pointee.width),
+                height: Int(allocatedFrame.pointee.height),
+                pixelFormatName: name ?? "unknown"
+            )
+        }
+    }
+    throw TransportStreamFixture.Failure(description: "no picture in \(url.lastPathComponent)")
 }

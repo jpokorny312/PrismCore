@@ -146,9 +146,11 @@ public enum LiveEvent: Sendable, Equatable {
     /// libavcodec refused the hardware without an error (its `get_format` falls back
     /// to the software format when the hardware cannot be set up), so no fall back
     /// was reported and the route silently became the CPU's - one thread, no
-    /// deinterlacing. Once per start, from the feed queue, after the picture was
-    /// made. Not reported for a decoder that was never on the hardware, nor for one
-    /// whose first picture came from the hardware.
+    /// deinterlacing. Once per start, from the feed queue, **right before**
+    /// `firstPictureDecoded` (the decoder looks at the picture's format when it comes
+    /// out, before it is emitted). Not reported for a decoder that was never on the
+    /// hardware (the CPU was asked for, the machine has no device, or a fall back reopened
+    /// it on the CPU), nor for one whose first picture came from the hardware.
     case hardwareRefused(pixelFormat: String)
 
     /// A message libavcodec or libavformat logged about the stream (`level` is its

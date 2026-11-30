@@ -1315,10 +1315,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// wiring. `false` when there is no video decoder. For tests.
     func decodeVideoPacketForTesting(_ packet: UnsafeMutablePointer<AVPacket>) throws -> Bool {
         try feedQueue.sync {
-            guard let videoDecoder else { return false }
-            try videoDecoder.decode(packet, emit: acceptVideo)
+            guard videoDecoder != nil else { return false }
+            try decodeVideoPacket(packet)
             return true
         }
+    }
+
+    /// Whether the video join is (again) looking for its start: no packet has been
+    /// handed to the decoder since the join began or since it was begun anew after a
+    /// hardware failure (`rejoinVideo`). For tests.
+    var joiningVideoForTesting: Bool {
+        feedQueue.sync { joiningVideo }
     }
 
     /// The live start gate, `nil` for a film. For tests.
@@ -1472,22 +1479,49 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         packet = allocated
     }
 
+    /// What a live source's video decoder tells the pipeline, as closures, which turn
+    /// into the host's events (`LiveEvent`). Only a live source has them: a film's
+    /// decoder is told to say nothing, so a film has no closure and no event. Each
+    /// holds the pipeline **weakly**: the decoder is the pipeline's, and a closure
+    /// must not make the pipeline its own owner.
+    struct LiveDecoderCallbacks {
+        /// VideoToolbox was given up on and the stream goes on in software.
+        let fellBackToCPU: @Sendable (Int32) -> Void
+        /// VideoToolbox failed on the first picture and was opened once more.
+        let retriedHardware: @Sendable (Int32) -> Void
+        /// Whether that retry still fits the host's start budget: it costs the time to the
+        /// next keyframe, so it is made only if it ends before the deadline with room to spare.
+        let mayRetryHardware: @Sendable () -> Bool
+        /// The decoder was opened with VideoToolbox and the first picture came in software
+        /// (the argument is the pixel format's name).
+        let refusedHardware: @Sendable (String) -> Void
+    }
+
+    private func makeLiveDecoderCallbacks() -> LiveDecoderCallbacks? {
+        guard live != nil else { return nil }
+        return LiveDecoderCallbacks(
+            fellBackToCPU: { [weak self] code in self?.emit(.decoderFellBackToCPU(code: code)) },
+            retriedHardware: { [weak self] code in self?.emit(.hardwareRetried(code: code)) },
+            mayRetryHardware: { [weak self] in
+                guard let self else { return false }
+                return LiveStartBudget.allowsHardwareRetry(at: self.timing.now(), deadline: self.startDeadline)
+            },
+            refusedHardware: { [weak self] format in self?.emit(.hardwareRefused(pixelFormat: format)) }
+        )
+    }
+
+    /// The closures a video decoder of this pipeline is given - the pipeline's side of
+    /// what the decoder reports - so that a test can call them without a hardware decode
+    /// that fails or refuses on cue. `nil` for a film. For tests.
+    var liveDecoderCallbacksForTesting: LiveDecoderCallbacks? { makeLiveDecoderCallbacks() }
+
     private func makeDecoders(audioStreamIndex requestedAudioStream: Int?) throws {
         guard let input else { throw Failure.notLoaded }
 
         let video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
         if video >= 0, let stream = input.pointee.streams[Int(video)] {
             do {
-                // Live only: a film's decoder is told to say nothing, so a film
-                // has no closure and no event. Weak: the decoder is the
-                // pipeline's, and the closure must not make the pipeline its own
-                // owner.
-                var reportFallback: (@Sendable (Int32) -> Void)?
-                if live != nil {
-                    reportFallback = { [weak self] code in
-                        self?.emit(.decoderFellBackToCPU(code: code))
-                    }
-                }
+                let callbacks = makeLiveDecoderCallbacks()
                 // Declared interlaced → run the deinterlacer. Routing only
                 // sends *verified* interlaced sources here, so this mostly
                 // agrees with the probe; when a host loads the pipeline
@@ -1507,7 +1541,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     allowHardware: allowHardwareDecode,
                     deinterlace: declaredInterlaced,
                     live: live,
-                    onHardwareFallback: reportFallback
+                    onHardwareFallback: callbacks?.fellBackToCPU,
+                    onHardwareRetry: callbacks?.retriedHardware,
+                    mayRetryHardware: callbacks?.mayRetryHardware,
+                    onHardwareRefused: callbacks?.refusedHardware
                 )
                 videoStreamIndex = video
                 videoScanCodec = Self.scanCodec(for: stream.pointee.codecpar.pointee.codec_id)
@@ -1834,8 +1871,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     }
 
     /// The budget's deadline, **while there is no picture**: it bounds a start and
-    /// nothing after it, and a deadline that passed seconds ago is not a limit of a
-    /// stream that is playing.
+    /// nothing after it. A join begun anew after the first picture (`rejoinVideo`) has
+    /// its own limits, and a deadline that passed seconds ago is not one of them.
     private var startDeadline: UInt64? {
         reportedFirstPictureDecoded ? nil : startBudget.deadline
     }
@@ -1881,6 +1918,28 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         guard count > 0 else { return }
         reportedSkippedForParameterSets = true
         emit(.skippedWaitingForParameterSets(count: count))
+    }
+
+    /// The one place a video packet goes to the decoder. A live source's decoder that
+    /// had to be reopened after a hardware failure says so (`consumeRejoin`), and the
+    /// join starts again.
+    private func decodeVideoPacket(_ packet: UnsafeMutablePointer<AVPacket>) throws {
+        try videoDecoder?.decode(packet, emit: acceptVideo)
+        if live != nil, videoDecoder?.consumeRejoin() == true { rejoinVideo() }
+    }
+
+    /// Live only: the decoder was reopened - VideoToolbox once more, or the CPU after
+    /// it gave up - and has never seen this stream's parameter sets; the packet that
+    /// failed was the one that carried them, and is gone. The join begins again, so
+    /// that the new decoder starts at a keyframe that carries what it needs (the rule
+    /// of `joinNeedsParameterSets` applies as it did to the first start) and not on
+    /// the pictures that follow, which refer to a keyframe it never saw. A source that
+    /// does not join (`LiveTuning.skipUndecodableBeforeFirstKeyframe` off) is not made
+    /// to start.
+    private func rejoinVideo() {
+        guard live?.skipUndecodableBeforeFirstKeyframe == true else { return }
+        joiningVideo = true
+        parameterSetWaitStartedAt = nil
     }
 
     /// Live only: what the host may read about the pictures the pipeline holds
@@ -2128,7 +2187,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 reportSkippedForParameterSets()
             }
             if live != nil { noteVideoPacket(packet) }
-            try videoDecoder?.decode(packet, emit: acceptVideo)
+            try decodeVideoPacket(packet)
         case audioStreamIndex:
             if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {
                 // Dropped while joining. Past the cap this is not a join any more.
@@ -2152,6 +2211,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         if live != nil, !reportedFirstPictureDecoded {
             reportedFirstPictureDecoded = true
             emit(.firstPictureDecoded)
+            // What the picture itself says about its fields and its size, from the decoder,
+            // which read it off the decoded frame (`firstPictureFields`). Right behind the
+            // moment, once, and nothing waits for it.
+            if let facts = videoDecoder?.firstPicture { emit(facts.event) }
         }
         // A track switch's rewind re-decodes frames the renderer already
         // holds; re-enqueuing them would make the video path a participant in

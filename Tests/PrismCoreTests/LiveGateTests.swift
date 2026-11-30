@@ -693,7 +693,10 @@ struct LiveGateTests {
         defer { teardown.run() }
         let source = try TransportStreamFixture.load()
         let probe = CallbackProbe()
-        let startup: [LiveEvent] = [.firstStartablePacket, .blankedFirstAccessUnit, .firstPictureDecoded, .firstPictureEnqueued]
+        let startup: [LiveEvent] = [
+            .firstStartablePacket, .blankedFirstAccessUnit, .firstPictureDecoded, .blankedFirstPictureFields,
+            .firstPictureEnqueued,
+        ]
         func isLate(_ event: LiveEvent) -> Bool { if case .audioLate = event { return true } else { return false } }
 
         // --- 1. A channel joined mid-GOP, its first audio frame torn, its sound behind the picture: the
@@ -751,7 +754,7 @@ struct LiveGateTests {
         settle(four.pipeline)
         #expect(four.events.moments == [
             .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
-            .firstPictureEnqueued, .clockStarted(by: .noGate),
+            .blankedFirstPictureFields, .firstPictureEnqueued, .clockStarted(by: .noGate),
         ])
 
         // --- 5. A tuning that does not skip the join does not report it. (Counter-proof: the same stream
@@ -1220,7 +1223,7 @@ struct LiveGateTests {
         // The start is reported the moment the picture anchors the clock: before it is with the display layer.
         #expect(one.rig.events.moments == [
             .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
-            .clockStarted(by: .audio), .firstPictureEnqueued,
+            .blankedFirstPictureFields, .clockStarted(by: .audio), .firstPictureEnqueued,
         ])
         one.rig.time.fire(0)
         #expect(one.rig.timeline.starts == 1, "the limit finds the gate open")
@@ -1246,7 +1249,7 @@ struct LiveGateTests {
         #expect(!two.rig.video.enqueued.isEmpty)
         #expect(two.rig.events.moments == [
             .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
-            .clockStarted(by: .timer), .firstPictureEnqueued,
+            .blankedFirstPictureFields, .clockStarted(by: .timer), .firstPictureEnqueued,
         ])
 
         // --- 3. A pause ends the hold, and the limit that had run out goes with it: the next play is a new
