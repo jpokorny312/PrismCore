@@ -119,6 +119,17 @@ struct StartRig {
         )
         let log = events
         pipeline.onLiveEvent = { log.record($0) }
+        if clock != nil {
+            // The libav scope (P3) counts its ten seconds on the clock it begins with, and a
+            // live `load` begins it with `Timing.now`: every packet would then read the
+            // ticking clock once more and move the readings the tests count. A scope that has
+            // already begun, on a still clock and a tap of its own, keeps the ticking clock to
+            // the start's logic (`beginLibavScope` keeps a scope a test put there, and its
+            // `begin` runs once).
+            let scope = LibavPipelineScope(tap: LibavLogTap(levels: LibavTestLevel().control))
+            scope.begin(now: LibavTestClock().now)
+            pipeline.libavScope = scope
+        }
     }
 
     /// The renderers play out what they hold and ask for more, `rounds` times.
