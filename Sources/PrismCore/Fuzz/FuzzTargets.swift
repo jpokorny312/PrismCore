@@ -42,6 +42,7 @@ package enum FuzzTargets {
         "a53-captions": { @Sendable in a53Captions($0) },
         "container-layout": { @Sendable in containerLayout($0) },
         "hdr10plus-sei": { @Sendable in hdr10PlusSEI($0) },
+        "h264-sps": { @Sendable in h264SPS($0) },
     ]
 
     // MARK: - Targets
@@ -92,6 +93,109 @@ package enum FuzzTargets {
                 }
             }
         }
+    }
+
+    /// The reader of an H.264 SPS (`H264SPS`) and the NAL scan under it (`AnnexBScan`), over
+    /// arbitrary bytes read as an RBSP, as an Annex B stream and as extradata in both of its
+    /// forms (`avcC` and Annex B).
+    ///
+    /// The wrong answers this guards are an "interlaced" the bytes do not support - it takes
+    /// the hardware away from a progressive stream - and a size no picture can have: so every
+    /// answer must be self-consistent (frames have no `mbaff` flag to read, a size comes as a
+    /// pair inside what a picture can measure), and the same SPS must read the same through
+    /// every carriage: escaped, framed as Annex B, and boxed as `avcC`. The scan's own
+    /// invariants are checked on the same bytes for both codecs: bytes that are not Annex B say
+    /// nothing else, at most `maxRecordedTypes` types are recorded, and the join rule is the
+    /// keyframe flag, then the parameter sets, as documented.
+    package static func h264SPS(_ bytes: [UInt8]) {
+        func check(_ facts: H264SPSFacts, from source: String) {
+            if facts.frameMbsOnly == nil, facts != .unreadable {
+                fatalError("\(source): \(facts) knows something without frame_mbs_only_flag")
+            }
+            if facts.frameMbsOnly == true, facts.mbaff != false {
+                fatalError("\(source): a frame-only stream has mbaff \(String(describing: facts.mbaff))")
+            }
+            if facts.interlacedCoding != facts.frameMbsOnly.map({ !$0 }) {
+                fatalError("\(source): interlacedCoding is not the inverse of frameMbsOnly")
+            }
+            if (facts.width == nil) != (facts.height == nil) {
+                fatalError("\(source): a size with one side: \(facts)")
+            }
+            if let width = facts.width, let height = facts.height,
+               !(1...H264SPS.maxPlausibleDimension).contains(width)
+                || !(1...H264SPS.maxPlausibleDimension).contains(height) {
+                fatalError("\(source): a size no picture has: \(width)x\(height)")
+            }
+        }
+
+        // The same SPS through every carriage. The bytes are given a stop bit first so that the
+        // payload never ends in a zero byte, which a NAL unit's end trims.
+        let rbsp = bytes + [0x80]
+        let facts = H264SPS.parse(rbsp: bytes)
+        check(facts, from: "parse(rbsp:)")
+        let escaped = escapingEmulationPrevention(rbsp)
+        guard H264SPS.unescape(escaped) == rbsp else {
+            fatalError("emulation prevention did not round-trip: \(rbsp) -> \(escaped)")
+        }
+        let reference = H264SPS.parse(rbsp: rbsp)
+        check(reference, from: "parse(rbsp:) of the framed bytes")
+        let nal = [UInt8(0x67)] + escaped
+        let annexB = [UInt8(0), 0, 0, 1] + nal
+        let fromAnnexB = annexB.withUnsafeBufferPointer { AnnexBScan.firstSPS(in: $0) }
+        guard fromAnnexB == reference else { fatalError("Annex B read \(fromAnnexB), the bytes say \(reference)") }
+        if nal.count <= Int(UInt16.max) {
+            let avcC: [UInt8] = [1, 0x64, 0x00, 0x28, 0xFF, 0xE1, UInt8(nal.count >> 8), UInt8(nal.count & 0xFF)]
+                + nal + [1, 0, 2, 0x68, 0xCE]
+            let fromAvcC = avcC.withUnsafeBufferPointer { AnnexBScan.firstSPS(inExtradata: $0) }
+            guard fromAvcC == reference else { fatalError("avcC read \(fromAvcC), the bytes say \(reference)") }
+        }
+
+        // The bytes as they are, as every kind of carrier.
+        check(bytes.withUnsafeBufferPointer { AnnexBScan.firstSPS(in: $0) }, from: "firstSPS(in:)")
+        check(bytes.withUnsafeBufferPointer { AnnexBScan.firstSPS(inExtradata: $0) }, from: "firstSPS(inExtradata:)")
+
+        for codec in [AnnexBScan.Codec.h264, .hevc] {
+            let summary = bytes.withUnsafeBufferPointer { AnnexBScan.summary(of: $0, codec: codec) }
+            guard summary.byteCount == bytes.count else { fatalError("the scan counted \(summary.byteCount) bytes of \(bytes.count)") }
+            guard summary.nalTypes.count <= AnnexBScan.maxRecordedTypes else {
+                fatalError("the scan recorded \(summary.nalTypes.count) NAL types")
+            }
+            if !summary.isAnnexB,
+               !summary.nalTypes.isEmpty || summary.hasIDR || summary.hasSPS || summary.hasPPS || summary.hasVPS {
+                fatalError("bytes that are not Annex B say something: \(summary)")
+            }
+            if codec == .h264, summary.hasVPS { fatalError("an H.264 stream with a VPS") }
+            let typeLimit: UInt8 = codec == .h264 ? 31 : 63
+            if let type = summary.nalTypes.first(where: { $0 > typeLimit }) { fatalError("NAL type \(type) for \(codec)") }
+            for keyframe in [true, false] {
+                let decision = AnnexBScan.joinDecision(
+                    isKeyframe: keyframe, needsParameterSets: true, summary: summary, codec: codec
+                )
+                let expected: AnnexBScan.JoinDecision = !keyframe ? .skipNotKeyframe
+                    : (!summary.isAnnexB || summary.carriesParameterSets(for: codec)) ? .join : .skipWaitingForParameterSets
+                guard decision == expected else { fatalError("join decision \(decision), the rule says \(expected)") }
+            }
+            // An SPS that was read out of the bytes was seen by the scan too.
+            if codec == .h264, bytes.withUnsafeBufferPointer({ AnnexBScan.firstSPS(in: $0) }) != .unreadable,
+               !summary.isAnnexB || !summary.hasSPS {
+                fatalError("an SPS was read that the scan did not see: \(summary)")
+            }
+        }
+    }
+
+    /// `rbsp` as the payload of a NAL unit: a `03` behind every `00 00` that a byte of 3 or less follows.
+    private static func escapingEmulationPrevention(_ rbsp: [UInt8]) -> [UInt8] {
+        var escaped: [UInt8] = []
+        var zeros = 0
+        for byte in rbsp {
+            if zeros >= 2, byte <= 3 {
+                escaped.append(3)
+                zeros = 0
+            }
+            escaped.append(byte)
+            zeros = byte == 0 ? zeros + 1 : 0
+        }
+        return escaped
     }
 
     /// The top-level element walk that produces a source's `headerBytes`,

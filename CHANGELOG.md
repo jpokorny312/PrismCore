@@ -40,6 +40,14 @@ source-compatible.)
   SPS flag ignored, `frame_mbs_only_flag` read inverted, and the emulation prevention
   not removed.
 
+  There is a new fuzz target, `h264-sps`, over the reader and the scan under it, with five
+  seeds (an access unit, `avcC` extradata, the RBSP of an x264 SPS, and two field-coded
+  SPSs, one of them with a scaling matrix); `seedsAreAccepted` proves that each of them
+  reaches its facts. Its checks: an answer is consistent with itself (a frame-only stream
+  has no `mbaff`, a size comes as a pair a picture can have), the same SPS reads the same
+  escaped, framed as Annex B and boxed as `avcC`, and the scan says nothing about bytes
+  that are not Annex B.
+
   *What is not shown.* No device ran this. The route from the **access unit** was tested
   with a progressive transport stream (which must be left alone) and with the parser on
   bytes; an interlaced H.264 *transport stream* going end to end was not built, so that
