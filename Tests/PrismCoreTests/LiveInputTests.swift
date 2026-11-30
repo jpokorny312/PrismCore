@@ -848,6 +848,8 @@ struct LiveInputTests {
 
         // The reopen on the CPU after a VideoToolbox failure (where this machine has VideoToolbox to fail): the
         // hardware context's suffix is replaced by the CPU context's — made anew by the reopen, not left over.
+        // A live source whose hardware decode fails before its first picture gets the hardware once more first
+        // (`recoverFromHardwareFailure`), so the reopen on the CPU is what the second failure brings.
         let hardware = try videoDecoder(live: LiveTuning(), hardware: true)
         defer { hardware.close() }
         if hardware.route == .videoToolboxZeroCopy {
@@ -857,7 +859,13 @@ struct LiveInputTests {
             try FFmpegError.check(av_new_packet(broken, 64), "av_new_packet")
             memset(broken!.pointee.data, 0xFF, 64)
             try hardware.decode(broken, emit: { _ in })
-            #expect(hardware.route == .softwareCopy, "the broken packet did not fail the hardware decode: the reopen was not reached")
+            // What the rest stands on: the first failure was the retry (it happened, and the owner is asked to
+            // join again), and the context it made is a hardware one, with the hardware's own description.
+            #expect(hardware.consumeRejoin(), "the broken packet did not fail the hardware decode: the retry was not reached")
+            #expect(hardware.route == .videoToolboxZeroCopy)
+            #expect(hardware.routeDescription == "h264 → videotoolbox (zero-copy) [low delay]")
+            try hardware.decode(broken, emit: { _ in })
+            #expect(hardware.route == .softwareCopy, "the second broken packet did not fail the hardware decode: the reopen was not reached")
             #expect(hardware.routeDescription == liveLine)
         }
 
