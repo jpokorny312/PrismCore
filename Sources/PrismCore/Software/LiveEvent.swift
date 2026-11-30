@@ -149,8 +149,9 @@ public enum LiveEvent: Sendable, Equatable {
     /// deinterlacing. Once per start, from the feed queue, **right before**
     /// `firstPictureDecoded` (the decoder looks at the picture's format when it comes
     /// out, before it is emitted). Not reported for a decoder that was never on the
-    /// hardware (the CPU was asked for, the machine has no device, or a fall back reopened
-    /// it on the CPU), nor for one whose first picture came from the hardware.
+    /// hardware (the CPU was asked for, the machine has no device, a fall back reopened
+    /// it on the CPU, or the parameter sets took the hardware away: `routedByParameterSets`),
+    /// nor for one whose first picture came from the hardware.
     case hardwareRefused(pixelFormat: String)
 
     /// A message libavcodec or libavformat logged about the stream (`level` is its

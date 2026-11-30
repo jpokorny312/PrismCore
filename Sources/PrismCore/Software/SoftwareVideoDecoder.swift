@@ -144,7 +144,9 @@ final class SoftwareVideoDecoder {
 
     /// Whether decoded frames pass through a deinterlacer before they become
     /// sample buffers — and, when they do, which one (see `gpuDeinterlaceName`).
-    private let wantsDeinterlace: Bool
+    /// Set at the init; a live source's decoder is turned on by the stream's own SPS
+    /// (`routeForInterlacedCoding`), before its first picture.
+    private(set) var wantsDeinterlace: Bool
 
     /// The VideoToolbox deinterlacer, when this FFmpeg build carries it.
     ///
@@ -924,6 +926,32 @@ final class SoftwareVideoDecoder {
         // the queue that feeds the decoder, outside every lock of this class:
         // the owner may read what the decoder says about its route.
         onHardwareFallback?(code)
+        return true
+    }
+
+    /// **Live only** (a film's decoder is never routed, and answers `false`): the stream's
+    /// own SPS says its pictures are coded as fields or with macroblock-adaptive frame/field
+    /// coding (`frame_mbs_only_flag` 0), which Apple's hardware decoder refuses - it answers
+    /// the first frame with an error, and libavcodec then falls back to software on its own,
+    /// without a word, after a start has been paid for on a decoder that cannot decode the
+    /// stream. This takes the hardware away **before the first decode**: the context is
+    /// reopened for the CPU (with the live slice threads, as every CPU reopen is), the
+    /// deinterlacer is turned on (the pictures are fields, whatever the container said about
+    /// them), and the hardware is not tried again for this stream.
+    ///
+    /// Nothing has been fed yet, so nothing is lost and no rejoin is asked for: the keyframe
+    /// the owner is about to hand over is the first this decoder sees.
+    ///
+    /// - Returns: whether the hardware was taken away - `false` for a decoder that was never on
+    ///   it (the CPU was asked for, or the machine has no VideoToolbox device), which only gets
+    ///   the deinterlacer.
+    @discardableResult
+    func routeForInterlacedCoding() throws -> Bool {
+        guard live != nil else { return false }
+        wantsDeinterlace = true
+        guard openedWithHardware, !hardwareAbandoned else { return false }
+        hardwareAbandoned = true
+        try reopenContext(hardware: false)
         return true
     }
 

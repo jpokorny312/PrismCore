@@ -486,6 +486,14 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// wait for parameter sets is counted from. `nil` until that packet comes (and
     /// again when the join is armed anew).
     private var parameterSetWaitStartedAt: UInt64?
+    /// Live H.264 only: the decoder's route was decided by the stream's SPS
+    /// (`routeByParameterSets`), from the extradata when the decoder was made or else from
+    /// the first packet it is given. Decided once; a stream whose SPS could not be read
+    /// never is, and goes on as it always did.
+    private var routedByParameterSets = false
+    /// What was decided, until it is said (`reportRoute`): the extradata's decision is made at
+    /// the load and said with the first packet, right behind `firstAccessUnit`.
+    private var pendingRouteEvent: LiveEvent?
     /// The most invalid audio packets a join may drop. A join costs the packet or
     /// two that begin mid-frame; an audio stream that goes on being rejected is
     /// not joining, it is broken, and it must fail like a film's would instead
@@ -1559,6 +1567,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             }
         }
 
+        // A live H.264 stream whose extradata carries its SPS is routed by it now, before any
+        // packet: the decoder that is about to be fed is the one the stream needs.
+        if live != nil, videoDecoder != nil, let stream = input.pointee.streams[Int(videoStreamIndex)] {
+            try routeByExtradata(of: stream)
+        }
+
         var audio = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, nil, 0)
         if let pick = requestedAudioStream, pick >= 0, pick < Int(input.pointee.nb_streams),
            let picked = input.pointee.streams[pick],
@@ -1800,13 +1814,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// flagged as a keyframe is the first a decoder can start from; the first one
     /// of all is the one the log says what it held (`LiveEvent.firstAccessUnit`) -
     /// the same packet when the join waited for a keyframe, which is the usual case.
-    private func noteVideoPacket(_ packet: UnsafeMutablePointer<AVPacket>) {
+    private func noteVideoPacket(_ packet: UnsafeMutablePointer<AVPacket>) throws {
         let startable = !reportedFirstStartablePacket && (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
         if startable {
             reportedFirstStartablePacket = true
             emit(.firstStartablePacket)
         }
-        noteFirstAccessUnit(packet)
+        try noteFirstAccessUnit(packet)
         if startable { reportJoinIfOver() }
     }
 
@@ -1814,7 +1828,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// scan is of the bytes of that one packet, never of a later one: a stream's
     /// first picture is where a start goes wrong, and a line per packet would be a
     /// cost on every one for the sake of the first.
-    private func noteFirstAccessUnit(_ packet: UnsafeMutablePointer<AVPacket>) {
+    private func noteFirstAccessUnit(_ packet: UnsafeMutablePointer<AVPacket>) throws {
         guard !reportedFirstAccessUnit else { return }
         reportedFirstAccessUnit = true
         let summary = scan(packet)
@@ -1823,6 +1837,63 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             idr: summary?.hasIDR ?? false, sps: summary?.hasSPS ?? false, pps: summary?.hasPPS ?? false,
             byteCount: Int(packet.pointee.size)
         ))
+        // The packet is not decoded yet (the caller decodes it after this returns), so a stream
+        // whose SPS only this packet carries is routed before its first decode.
+        try routeByAccessUnit(Self.bytes(of: packet))
+    }
+
+    /// The bytes of a packet, an empty buffer for one with none.
+    private static func bytes(of packet: UnsafeMutablePointer<AVPacket>) -> UnsafeBufferPointer<UInt8> {
+        guard let data = packet.pointee.data, packet.pointee.size > 0 else {
+            return UnsafeBufferPointer(start: nil, count: 0)
+        }
+        return UnsafeBufferPointer(start: UnsafePointer(data), count: Int(packet.pointee.size))
+    }
+
+    /// Live H.264 only: the route by the SPS in the stream's **extradata** (an MP4 or Matroska
+    /// file's `avcC`, or the Annex B record a probe extracted from a transport stream). A stream
+    /// the probe found no extradata for, and one whose SPS cannot be read, is decided - or not -
+    /// by the first packet (`routeByAccessUnit`).
+    private func routeByExtradata(of stream: UnsafeMutablePointer<AVStream>) throws {
+        guard videoScanCodec == .h264 else { return }
+        let parameters = stream.pointee.codecpar.pointee
+        guard let extradata = parameters.extradata, parameters.extradata_size > 0 else { return }
+        try routeByParameterSets(AnnexBScan.firstSPS(inExtradata: UnsafeBufferPointer(
+            start: UnsafePointer(extradata), count: Int(parameters.extradata_size)
+        )))
+    }
+
+    /// Live H.264 only: the route by the SPS in the **first access unit the decoder is given**
+    /// - for a stream whose probe ended before the first parameter sets came, the join's
+    /// keyframe is the first place they are - and then says what has been decided
+    /// (`reportRoute`), whichever way it was decided: right behind `firstAccessUnit`, before the
+    /// first picture.
+    private func routeByAccessUnit(_ bytes: UnsafeBufferPointer<UInt8>) throws {
+        if !routedByParameterSets, videoScanCodec == .h264 {
+            try routeByParameterSets(AnnexBScan.firstSPS(in: bytes))
+        }
+        reportRoute()
+    }
+
+    /// What the SPS says about the coding of the pictures decides the decoder's route
+    /// (`SoftwareVideoDecoder.routeForInterlacedCoding`): coded as fields, it is the CPU's,
+    /// with the deinterlacer, and VideoToolbox is never tried. A progressive stream is left
+    /// as it was, and an SPS that could not be read decides nothing.
+    private func routeByParameterSets(_ facts: H264SPSFacts) throws {
+        guard !routedByParameterSets, let interlacedCoding = facts.interlacedCoding,
+              let decoder = videoDecoder else { return }
+        routedByParameterSets = true
+        var hardwareOff = false
+        if interlacedCoding { hardwareOff = try decoder.routeForInterlacedCoding() }
+        pendingRouteEvent = .routedByParameterSets(
+            interlacedCoding: interlacedCoding, hardwareOff: hardwareOff, width: facts.width, height: facts.height
+        )
+    }
+
+    private func reportRoute() {
+        guard let event = pendingRouteEvent else { return }
+        pendingRouteEvent = nil
+        emit(event)
     }
 
     /// The NAL scan that fits a codec: H.264 and HEVC are the two whose parameter sets
@@ -2186,7 +2257,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 joiningVideo = false
                 reportSkippedForParameterSets()
             }
-            if live != nil { noteVideoPacket(packet) }
+            if live != nil { try noteVideoPacket(packet) }
             try decodeVideoPacket(packet)
         case audioStreamIndex:
             if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {

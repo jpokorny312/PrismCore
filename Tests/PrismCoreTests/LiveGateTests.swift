@@ -694,7 +694,7 @@ struct LiveGateTests {
         let source = try TransportStreamFixture.load()
         let probe = CallbackProbe()
         let startup: [LiveEvent] = [
-            .firstStartablePacket, .blankedFirstAccessUnit, .firstPictureDecoded, .blankedFirstPictureFields,
+            .firstStartablePacket, .blankedFirstAccessUnit, .blankedRoutedByParameterSets, .firstPictureDecoded, .blankedFirstPictureFields,
             .firstPictureEnqueued,
         ]
         func isLate(_ event: LiveEvent) -> Bool { if case .audioLate = event { return true } else { return false } }
@@ -752,6 +752,7 @@ struct LiveGateTests {
         settle(four.pipeline)
         four.pipeline.play()
         settle(four.pipeline)
+        // (VP9 has no SPS to read: the route by the parameter sets says nothing about it, as for any codec but H.264.)
         #expect(four.events.moments == [
             .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
             .blankedFirstPictureFields, .firstPictureEnqueued, .clockStarted(by: .noGate),
@@ -1222,7 +1223,7 @@ struct LiveGateTests {
         #expect(!one.gate.snapshot.isHolding)
         // The start is reported the moment the picture anchors the clock: before it is with the display layer.
         #expect(one.rig.events.moments == [
-            .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
+            .firstStartablePacket, .blankedFirstAccessUnit, .blankedRoutedByParameterSets, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
             .blankedFirstPictureFields, .clockStarted(by: .audio), .firstPictureEnqueued,
         ])
         one.rig.time.fire(0)
@@ -1248,7 +1249,7 @@ struct LiveGateTests {
         #expect(two.rig.timeline.rate == 1)
         #expect(!two.rig.video.enqueued.isEmpty)
         #expect(two.rig.events.moments == [
-            .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
+            .firstStartablePacket, .blankedFirstAccessUnit, .blankedRoutedByParameterSets, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
             .blankedFirstPictureFields, .clockStarted(by: .timer), .firstPictureEnqueued,
         ])
 

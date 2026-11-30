@@ -19,12 +19,16 @@ extension LiveEvent {
     static let blankedFirstPictureFields = LiveEvent.firstPictureFields(
         interlaced: false, topFieldFirst: false, width: 0, height: 0
     )
+    static let blankedRoutedByParameterSets = LiveEvent.routedByParameterSets(
+        interlacedCoding: false, hardwareOff: false, width: nil, height: nil
+    )
 
     /// This event with the numbers of a measurement blanked (anything else as it is).
     var blanked: LiveEvent {
         switch self {
         case .firstAccessUnit: return .blankedFirstAccessUnit
         case .firstPictureFields: return .blankedFirstPictureFields
+        case .routedByParameterSets: return .blankedRoutedByParameterSets
         default: return self
         }
     }
