@@ -94,17 +94,27 @@ final class ManualTiming: @unchecked Sendable {
 /// pipeline's locks makes that thread wait for the lock the callback's own
 /// thread holds: it never finishes, and the limit turns a deadlock into a
 /// finding.
+///
+/// The reads run on a thread of their own and not on `DispatchQueue.global()`,
+/// and the limit is long. While the whole suite runs, a block put on the global
+/// queue waits for a worker thread the system is slow to start: the hop from
+/// `async` to the block's first line was measured at 0.5 to 1.3 s in a run with
+/// no more than the older suites, and at 2.2 s next to newer ones - a hop, not a
+/// deadlock, and the old limit of 2 s turned it into a failure at
+/// `UniversalVideoTests` (`hostReads.outcomes == [true]`). A thread that is
+/// started by hand needs no worker from the pool. A passing run never waits for
+/// the limit; only a deadlock does, and that is a finding whatever the limit.
 final class CallbackProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var finished: [Bool] = []
 
     func read(_ reads: @escaping @Sendable () -> Void) {
         let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread {
             reads()
             done.signal()
-        }
-        let ok = done.wait(timeout: .now() + 2) == .success
+        }.start()
+        let ok = done.wait(timeout: .now() + 10) == .success
         lock.withLock { finished.append(ok) }
     }
 
