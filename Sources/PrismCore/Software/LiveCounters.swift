@@ -7,9 +7,13 @@ import Foundation
 ///
 /// Counting only: nothing in the pipeline's behaviour depends on a counter, and a
 /// film has none (all zeros). The values are totals since the pipeline started, **except**
-/// `audioAheadMinMilliseconds`, which is the smallest lead of the sound over the
-/// clock since the host last read it and starts over with every read - a host that
-/// logs every ten seconds reads a ten-second window.
+/// four **window values**, which cover the time since the host last read them and start
+/// over with every read - a host that logs every ten seconds reads a ten-second window:
+/// `audioAheadMinMilliseconds` (the smallest lead of the sound over the clock) and the
+/// three of the set-aside pictures, `deferredPackets` (how many were set aside) and the
+/// two peaks `deferredPeakKiB` and `deferredPeakMilliseconds` (the most the queue held).
+/// A peak starts its window at the queue's level of that moment and not at 0, so a queue
+/// that keeps holding shows its level in every window.
 ///
 /// Two of the pairs are counted separately on purpose and mean different things:
 /// `heldByVideoCap` is the reader stopping because the decoded pictures reached
@@ -51,6 +55,24 @@ public struct LiveCounters: Sendable, Equatable {
     public var deferredLimitHit: Int
     public var deferredLimitHitMilliseconds: Int
 
+    /// How many compressed picture packets were **set aside** since the last read: appended
+    /// to the queue in which pictures wait compressed while the decoded ones are at their
+    /// cap, so that the reader can go on to the sound (`DeferredVideoQueue`). `0` for a
+    /// window in which the reader never needed it. A **window value**: a read starts it over.
+    public var deferredPackets: Int
+
+    /// The largest content of that queue since the last read, in KiB, **rounded up**: any
+    /// content reads at least `1`. The window starts at the queue's level at the moment of
+    /// the read, not at `0`; a window in which nothing was set aside and the queue is
+    /// empty reads `0`. A **window value**.
+    public var deferredPeakKiB: Int
+
+    /// The largest stretch of stream time that queue held since the last read, in
+    /// milliseconds: the span its bound of 4 seconds is asked about (the decode times of
+    /// the oldest and the newest packet in it). Starts its window at the queue's level at
+    /// the read like `deferredPeakKiB`. A **window value**.
+    public var deferredPeakMilliseconds: Int
+
     public init(
         audioAheadMinMilliseconds: Int = 0,
         audioGaps: Int = 0,
@@ -61,7 +83,10 @@ public struct LiveCounters: Sendable, Equatable {
         heldByVideoCap: Int = 0,
         heldByVideoCapMilliseconds: Int = 0,
         deferredLimitHit: Int = 0,
-        deferredLimitHitMilliseconds: Int = 0
+        deferredLimitHitMilliseconds: Int = 0,
+        deferredPackets: Int = 0,
+        deferredPeakKiB: Int = 0,
+        deferredPeakMilliseconds: Int = 0
     ) {
         self.audioAheadMinMilliseconds = audioAheadMinMilliseconds
         self.audioGaps = audioGaps
@@ -73,6 +98,9 @@ public struct LiveCounters: Sendable, Equatable {
         self.heldByVideoCapMilliseconds = heldByVideoCapMilliseconds
         self.deferredLimitHit = deferredLimitHit
         self.deferredLimitHitMilliseconds = deferredLimitHitMilliseconds
+        self.deferredPackets = deferredPackets
+        self.deferredPeakKiB = deferredPeakKiB
+        self.deferredPeakMilliseconds = deferredPeakMilliseconds
     }
 
     /// Nothing counted: what a film reads, and what a live pipeline reads before it
