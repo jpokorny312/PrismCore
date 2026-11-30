@@ -36,9 +36,22 @@ public enum GateOpener: Sendable, Equatable {
 /// absence is all the host has to go on there: see `skippedPackets` and
 /// `audioLate`.
 ///
-/// The last kind, `decoderFellBackToCPU`, is not part of that order: it comes
-/// when a hardware decode fails, which can be at any time after the first
-/// picture, and at most once per start.
+/// `decoderFellBackToCPU` is not part of that order: it comes when a hardware
+/// decode fails, which can be at any time after the first picture, and at most
+/// once per start.
+///
+/// **What a start tells about itself, beyond its moments** (all live only, like
+/// every event): `firstAccessUnit` (what the first packet the decoder was given
+/// held), `firstPictureFields` (what the first decoded picture says about its
+/// fields), `hardwareRefused` (VideoToolbox was asked for and the pictures came
+/// in software), `hardwareRetried` (VideoToolbox failed on the first picture and
+/// was opened once more), `skippedWaitingForParameterSets` (keyframes the join
+/// passed over because the stream carried no parameter sets in them),
+/// `routedByParameterSets` (what the SPS said about interlaced coding, and the
+/// decoder's route because of it) and `libavMessage` (what libavcodec and
+/// libavformat say about the stream, for the host's log). They are measurements
+/// for the log: nothing in the pipeline waits for the host to read them, and a
+/// host that ignores them loses a diagnosis and nothing else.
 public enum LiveEvent: Sendable, Equatable {
     /// The first video packet the demuxer handed on that a decoder can start
     /// from: one libavformat flags as a keyframe (an IDR, or an I picture with
@@ -101,4 +114,99 @@ public enum LiveEvent: Sendable, Equatable {
     /// fallback. It is reported after the CPU decoder is open, from the feed
     /// queue, and not tied to the order of the events above.
     case decoderFellBackToCPU(code: Int32)
+
+    /// The join passed over `count` keyframe packets because they did not carry the
+    /// parameter sets the decoder needs (SPS and PPS; VPS too for HEVC), in a stream
+    /// whose probe found none either (no extradata: the analysis ended before the
+    /// first parameter sets came, which is what a channel joined mid-GOP does).
+    /// A decoder started on such a packet is started blind: VideoToolbox cannot set
+    /// itself up, and the CPU decoder rejects what follows. These packets are part
+    /// of `skippedPackets.video` too; this says how many of those were keyframes.
+    ///
+    /// Reported once, **when the video join ends** - at the first packet that does
+    /// carry them, or when the wait for them ran out and the load failed with
+    /// `SoftwarePlaybackPipeline.Failure.noParameterSets` (the event comes first).
+    /// **Not reported when there was nothing to wait for**: a stream whose probe
+    /// found its parameter sets, a codec that has none in the bitstream, and every
+    /// source whose first keyframe packet carried them - which is most.
+    case skippedWaitingForParameterSets(count: Int)
+
+    /// VideoToolbox failed on the first picture of the stream - before any picture
+    /// had come out - and the decoder opened it **once more** instead of giving it
+    /// up (`code` is libavcodec's error of the call that failed, as for
+    /// `decoderFellBackToCPU`). The decoder starts again at the next keyframe that
+    /// carries what a decoder needs (the join is armed again). Once per start at
+    /// most, and only inside the start budget (`LiveTuning.startBudgetMilliseconds`):
+    /// a failure that comes too late to be retried is `decoderFellBackToCPU` at once.
+    /// A second failure is `decoderFellBackToCPU` as before.
+    case hardwareRetried(code: Int32)
+
+    /// The video decoder was **opened with VideoToolbox** and its first picture came
+    /// in **software** (`pixelFormat` is libavutil's name for it, `"yuv420p"`):
+    /// libavcodec refused the hardware without an error (its `get_format` falls back
+    /// to the software format when the hardware cannot be set up), so no fall back
+    /// was reported and the route silently became the CPU's - one thread, no
+    /// deinterlacing. Once per start, from the feed queue, **right before**
+    /// `firstPictureDecoded` (the decoder looks at the picture's format when it comes
+    /// out, before it is emitted). Not reported for a decoder that was never on the
+    /// hardware (the CPU was asked for, the machine has no device, a fall back reopened
+    /// it on the CPU, or the parameter sets took the hardware away: `routedByParameterSets`),
+    /// nor for one whose first picture came from the hardware.
+    case hardwareRefused(pixelFormat: String)
+
+    /// A message libavcodec or libavformat logged about the stream (`level` is its
+    /// `AV_LOG_*` level, `text` one line with no address, host, path or token in it;
+    /// the tap that makes them drops every line that has one). At most a dozen per
+    /// start, identical consecutive lines collapsed. From whichever thread libav
+    /// logged on, **never** from inside libav's callback: the host's closure runs
+    /// like it does for every other event.
+    case libavMessage(level: Int32, text: String)
+
+    /// What the first picture the decoder produced says about its fields and its size,
+    /// read off the decoded frame before anything is done with it: `interlaced` is
+    /// libavcodec's `AV_FRAME_FLAG_INTERLACED`, `topFieldFirst` its
+    /// `AV_FRAME_FLAG_TOP_FIELD_FIRST`, `width` and `height` the frame's own - **after
+    /// cropping** (`AVFrame.width` and `.height`: a 1080-line picture coded as 1088 lines
+    /// is 1080). The size is what really plays: a stream the probe could not measure
+    /// reports 0x0 until a picture comes, and the host's rule on the size can only run
+    /// on this. The fields decide whether a channel the probe calls "field unknown"
+    /// really is interlaced. **A measurement only**: nothing is decided on it here.
+    /// Once per start, right after `firstPictureDecoded`.
+    case firstPictureFields(interlaced: Bool, topFieldFirst: Bool, width: Int, height: Int)
+
+    /// What the first video packet the decoder was given held: `key` is
+    /// libavformat's keyframe flag on it; `idr`, `sps` and `pps` are what its bytes
+    /// say (an Annex B scan; HEVC's IDR types, SPS and PPS), all `false` for a
+    /// packet that is not Annex B (the length-prefixed H.264 of a Matroska); and
+    /// `byteCount` is its size. The packet the join starts on, once per start,
+    /// before it is decoded: it comes with `firstStartablePacket` when that packet
+    /// is the keyframe (after it), and alone for a join that does not wait for one
+    /// (`LiveTuning.skipUndecodableBeforeFirstKeyframe` off).
+    case firstAccessUnit(key: Bool, idr: Bool, sps: Bool, pps: Bool, byteCount: Int)
+
+    /// What the stream's **sequence parameter set** said about how its pictures are
+    /// coded, and what the video decoder was opened as because of it: `interlacedCoding`
+    /// is the SPS's `frame_mbs_only_flag == 0` (field pictures or macroblock-adaptive
+    /// frame/field coding: the coding tools of an interlaced broadcast, whatever the
+    /// container says about the fields), `hardwareOff` that **the SPS took VideoToolbox
+    /// away**: Apple's hardware decoder refuses such a stream (`VTDecompressionSession`
+    /// answers `kVTVideoDecoderMalfunctionErr`, and libavcodec's hardware set-up then
+    /// falls back to software without an error), so the decoder was opened for the CPU
+    /// at once - with the live slice threads, and with the deinterlacer on. `false`
+    /// for a stream the SPS calls progressive, and for a decoder that was never on
+    /// the hardware.
+    ///
+    /// `width` and `height` are the picture size **the same SPS states**, after its cropping
+    /// rectangle (`frame_cropping_flag`; the offsets are in units of two lines or four for
+    /// field coding, as the standard has it) - what the first picture will measure, known
+    /// before it exists, so that a host's rule on the size does not have to wait for it
+    /// (compare `firstPictureFields`, which carries the size of the picture itself). `nil`
+    /// when the SPS names a size that makes no picture (a cropping that leaves nothing).
+    ///
+    /// H.264 only, live only. Said once per start, **after `firstAccessUnit` and before
+    /// the first picture** (the SPS is the decoder's extradata, or - when the probe found
+    /// none - the one in the packet the join starts on, read before that packet is
+    /// decoded). **Not said** when no SPS could be read or understood: the route is then
+    /// what it always was.
+    case routedByParameterSets(interlacedCoding: Bool, hardwareOff: Bool, width: Int?, height: Int?)
 }

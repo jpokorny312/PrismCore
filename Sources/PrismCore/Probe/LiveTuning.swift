@@ -69,6 +69,38 @@ public struct LiveTuning: Sendable, Equatable {
     /// proven fact — this switch is how a device run compares.
     public var skipUndecodableBeforeFirstKeyframe: Bool
 
+    /// How long a live join waits for the **parameter sets** (SPS and PPS; VPS too
+    /// for HEVC) of a stream whose probe found none, in milliseconds from the first
+    /// video packet. Such a stream (`extradata_size == 0`, the analysis ended before
+    /// the first parameter sets came) cannot be joined at just any keyframe: a
+    /// keyframe packet that does not carry them starts a decoder that has never
+    /// seen them, and VideoToolbox cannot set itself up on it (the 15:50 ZDF start)
+    /// or the CPU decoder rejects what follows. The join takes only a keyframe
+    /// packet that carries them; when none has come by this limit - or by the start
+    /// budget's deadline, whichever is earlier - the load fails with
+    /// `SoftwarePlaybackPipeline.Failure.noParameterSets`, so that the host's own
+    /// limit does not fire first and hide the cause. A stream whose probe found its
+    /// parameter sets, and every film, never waits. Only used when
+    /// `skipUndecodableBeforeFirstKeyframe` is on.
+    ///
+    /// `0` (or less) turns the rule **off**: the join takes any keyframe packet, as it did
+    /// before the rule existed - the switch a device run compares with.
+    public var parameterSetWaitMilliseconds: Int
+
+    /// The host's whole budget for a start, in milliseconds **from the host's own
+    /// start of the load** (`SoftwarePlaybackPipeline.load(probed:...loadStartedAt:)`;
+    /// without it, from the pipeline's own `load`), or `0` for none, which is what
+    /// a film and every host that does not set it get. The host has a limit of its
+    /// own for "no picture yet" (the app's is 6 s, and it counts from before the
+    /// probe, 2 to 2.5 s of it); two things inside the pipeline must end before it
+    /// does, or its collective timeout hides the real cause:
+    /// the wait for parameter sets, and the one retry of VideoToolbox after it failed
+    /// on the first picture. Both stop at the **deadline**, `startBudget - 1000 ms`
+    /// after the load began: the wait ends there at the latest, and a retry is made
+    /// only if it can still end 1.5 s before it. The budget bounds nothing after the
+    /// first picture.
+    public var startBudgetMilliseconds: Int
+
     /// How long the feed loop sleeps, in milliseconds, whenever it comes round
     /// with nothing to read (both queues at their caps). AVFoundation calls the
     /// renderers' request block again at once while a renderer is still ready,
@@ -177,7 +209,9 @@ public struct LiveTuning: Sendable, Equatable {
         pumpBackoffMilliseconds: Int = 5,
         gate: Gate = Gate(),
         videoDepth: Int = 14,
-        skipUndecodableBeforeFirstKeyframe: Bool = true
+        skipUndecodableBeforeFirstKeyframe: Bool = true,
+        parameterSetWaitMilliseconds: Int = 3000,
+        startBudgetMilliseconds: Int = 0
     ) {
         self.analyzeDurationMicroseconds = analyzeDurationMicroseconds
         self.probeSizeBytes = probeSizeBytes
@@ -188,6 +222,8 @@ public struct LiveTuning: Sendable, Equatable {
         self.gate = gate
         self.videoDepth = videoDepth
         self.skipUndecodableBeforeFirstKeyframe = skipUndecodableBeforeFirstKeyframe
+        self.parameterSetWaitMilliseconds = parameterSetWaitMilliseconds
+        self.startBudgetMilliseconds = startBudgetMilliseconds
     }
 
     /// The combination the probe measured (see the type's documentation).

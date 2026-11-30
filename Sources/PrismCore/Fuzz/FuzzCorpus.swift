@@ -24,7 +24,66 @@ package enum FuzzSeeds {
         "a53-captions": [captionedAccessUnit, xdsAccessUnit],
         "container-layout": [matroskaHead, faststartMP4Head],
         "hdr10plus-sei": [hdr10PlusAccessUnit(annexB: false), hdr10PlusAccessUnit(annexB: true)],
+        "h264-sps": [h264AccessUnit, h264Extradata, h264SPSRBSP, h264FieldCodedRBSP, h264ScaledFieldCodedRBSP],
     ]
+
+    // MARK: - H.264 SPS
+
+    /// An x264 High-profile SPS (1920x1080, frames, a cropping rectangle at the bottom) as the NAL
+    /// unit it travels in: the header byte, then a payload with an emulation prevention byte in the
+    /// VUI, where the reader never goes.
+    package static let h264SPSNAL: [UInt8] = [
+        0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x44,
+        0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xC8, 0x3C, 0x60, 0xC6, 0x58,
+    ]
+
+    private static let h264PPSNAL: [UInt8] = [0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0]
+
+    /// A keyframe's access unit the way a transport stream carries it: delimiter, SPS, PPS, IDR slice.
+    package static let h264AccessUnit: [UInt8] = [0, 0, 0, 1, 0x09, 0xF0]
+        + [0, 0, 0, 1] + h264SPSNAL + [0, 0, 0, 1] + h264PPSNAL + [0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x33, 0xFF]
+
+    /// The same SPS and PPS as the `avcC` record of a file's extradata.
+    package static let h264Extradata: [UInt8] = [1, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, UInt8(h264SPSNAL.count)]
+        + h264SPSNAL + [1, 0x00, UInt8(h264PPSNAL.count)] + h264PPSNAL
+
+    /// The RBSP of that SPS: the payload with its emulation prevention bytes taken out.
+    package static let h264SPSRBSP: [UInt8] = [
+        0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x44,
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xC8, 0x3C, 0x60, 0xC6, 0x58,
+    ]
+
+    /// A Baseline SPS of a stream coded with macroblock-adaptive frame/field coding, 45 macroblocks
+    /// across and 18 map units (pairs of rows) down: 720x576. Written bit by bit from H.264 7.3.2.1.1.
+    package static let h264FieldCodedRBSP: [UInt8] = bytes(fromBits: """
+        01000010 00000000 00011110  1 1 1 1  010 0  00000101101 000010010  0 1  1 0 0  1
+        """)
+
+    /// A High-profile SPS of a stream coded as fields with a scaling matrix (the first list ends
+    /// at once, the others are not present), 1920x1088 less a cropping offset of two: 1920x1080.
+    package static let h264ScaledFieldCodedRBSP: [UInt8] = bytes(fromBits: """
+        01100100 00000000 00101000  1  010 1 1 0  1  1 000010001 0000000  1 1 1 011 0
+        0000001111000 00000100010  0 0 1  1 1 1 1 011  0  1
+        """)
+
+    /// The bytes of a string of `0` and `1` characters, other characters ignored, the last byte
+    /// padded with zero bits.
+    private static func bytes(fromBits bits: String) -> [UInt8] {
+        var result: [UInt8] = []
+        var current: UInt8 = 0
+        var count = 0
+        for character in bits where character == "0" || character == "1" {
+            current = (current << 1) | (character == "1" ? 1 : 0)
+            count += 1
+            if count == 8 {
+                result.append(current)
+                current = 0
+                count = 0
+            }
+        }
+        if count > 0 { result.append(current << UInt8(8 - count)) }
+        return result
+    }
 
     /// A complete ST 2094-40 `user_data_registered_itu_t_t35` payload: one
     /// window, nine percentiles, a tone-mapping curve — the bytes

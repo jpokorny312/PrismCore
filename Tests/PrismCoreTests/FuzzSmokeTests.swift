@@ -131,5 +131,30 @@ struct FuzzSmokeTests {
             }
             #expect(version == 1, "the HDR10+ seed never reached its message (\(framing))")
         }
+
+        // The SPS seeds must get through the framing to the facts in every carriage, and the two
+        // field-coded ones through the profile and scaling-list branches to frame_mbs_only_flag, the
+        // mbaff flag and the cropping rectangle: a seed that dies at the NAL framing exercises
+        // nothing a mutation of the SPS could break.
+        let frames = H264SPSFacts(frameMbsOnly: true, mbaff: false, width: 1920, height: 1080)
+        #expect(H264SPS.parse(rbsp: FuzzSeeds.h264SPSRBSP) == frames, "the RBSP seed never reached the cropping rectangle")
+        #expect(
+            FuzzSeeds.h264AccessUnit.withUnsafeBufferPointer { AnnexBScan.firstSPS(in: $0) } == frames,
+            "the access unit seed never reached its SPS"
+        )
+        #expect(
+            FuzzSeeds.h264Extradata.withUnsafeBufferPointer { AnnexBScan.firstSPS(inExtradata: $0) } == frames,
+            "the avcC seed never reached its SPS"
+        )
+        #expect(
+            H264SPS.parse(rbsp: FuzzSeeds.h264FieldCodedRBSP)
+                == H264SPSFacts(frameMbsOnly: false, mbaff: true, width: 720, height: 576),
+            "the field-coded seed never reached mb_adaptive_frame_field_flag"
+        )
+        #expect(
+            H264SPS.parse(rbsp: FuzzSeeds.h264ScaledFieldCodedRBSP)
+                == H264SPSFacts(frameMbsOnly: false, mbaff: false, width: 1920, height: 1080),
+            "the scaling-matrix seed never got past its lists to the cropping rectangle"
+        )
     }
 }

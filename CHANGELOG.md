@@ -10,6 +10,190 @@ source-compatible.)
 
 ### Added
 
+- **A live start that does not run blind into a hardware refusal: the route by the stream's own SPS (`LiveEvent.routedByParameterSets(interlacedCoding:hardwareOff:width:height:)`).**
+  An H.264 stream whose sequence parameter set says `frame_mbs_only_flag` 0 (coded as
+  fields, or with macroblock-adaptive frame/field coding) is refused by Apple's hardware
+  decoder; libavcodec then falls back to software on its own, without an error, after
+  the start has paid for the attempt (what `hardwareRefused` reports). A **live**
+  source's decoder is now routed by the SPS before its first decode: the CPU context
+  with the live slice threads, the deinterlacer on, and VideoToolbox not tried again for
+  that stream. The SPS is read where it is first available - the stream's extradata when
+  the decoder is made (a file's `avcC`, or what a transport stream's probe extracted),
+  else the first access unit the decoder is given - by one decision function. The host
+  is told once, right behind `firstAccessUnit` and before the first picture: whether the
+  stream is coded as fields, whether the hardware was taken away (`false` for a decoder
+  that was never on it), and the picture size the SPS states (cropping included, `nil`
+  when it cannot be told).
+
+  A progressive stream, every other codec, a film (its decoder is never routed, as
+  before) and an SPS that cannot be read keep the route they had: unreadable means
+  undecided, not interlaced. The reader (`H264SPS`, internal, pure) walks the profile
+  list, the scaling-matrix and picture-order-count branches up to `frame_mbs_only_flag`,
+  `mb_adaptive_frame_field_flag` and the cropping rectangle, with emulation prevention
+  removed first, and never reads the VUI.
+
+  Pinned by `H264SPSTests` (SPSs written by the test branch by branch, with the escape
+  case made from 2^31-sized offsets so that it provably needs escaping; a real encoder's
+  SPS decoded by hand; the committed fixtures against what libavcodec decodes off the
+  same bytes; random bytes that must never crash) and `LiveStartSPSRouteTests` (the
+  decoder, and the pipeline for both ways the SPS arrives). Three mutants are red: the
+  SPS flag ignored, `frame_mbs_only_flag` read inverted, and the emulation prevention
+  not removed.
+
+  There is a new fuzz target, `h264-sps`, over the reader and the scan under it, with five
+  seeds (an access unit, `avcC` extradata, the RBSP of an x264 SPS, and two field-coded
+  SPSs, one of them with a scaling matrix); `seedsAreAccepted` proves that each of them
+  reaches its facts. Its checks: an answer is consistent with itself (a frame-only stream
+  has no `mbaff`, a size comes as a pair a picture can have), the same SPS reads the same
+  escaped, framed as Annex B and boxed as `avcC`, and the scan says nothing about bytes
+  that are not Annex B.
+
+  *What is not shown.* No device ran this. The route from the **access unit** was tested
+  with a progressive transport stream (which must be left alone) and with the parser on
+  bytes; an interlaced H.264 *transport stream* going end to end was not built, so that
+  one path is covered by the parser tests and the extradata route, not by a run. Only
+  H.264 is routed; HEVC and MPEG-2 are not read.
+
+- **The first picture says how it is built: `LiveEvent.firstPictureFields(interlaced:topFieldFirst:width:height:)`.**
+  Once per start, right behind `firstPictureDecoded`, read off the first decoded frame
+  before anything is done with it: the interlaced and top-field-first flags libavcodec
+  set on it, and its own width and height (the **cropped** size: a 1088-line coded
+  picture with a bottom crop is 1080). The flags are reported as they are - top field
+  first is not hidden for a progressive picture. A film has no event.
+
+  Pinned by `LiveStartRouteTests`: the mapping from flags to event as a pure function
+  (the interlaced and top-field bits are two separate bits, and the other flags say
+  nothing), and a real first picture of a progressive and of an interlaced fixture
+  against what libavcodec reads off the same bytes. One mutant is red: the two flags swapped.
+
+  *What is not shown.* Whether a real broadcast channel's pictures carry these flags the
+  way the fixtures' do is not examined; nothing ran on a device.
+
+- **The host is told when VideoToolbox was refused without an error: `LiveEvent.hardwareRefused(pixelFormat:)`.**
+  A decoder opened with VideoToolbox whose **first picture comes in software** was
+  refused the hardware: libavcodec's `get_format` returns the software format when the
+  hardware cannot be set up for a stream, and decoding goes on, so no fall back was ever
+  reported and the route silently became the CPU's. The decoder now looks at the first
+  frame's pixel format and says once, before the picture is emitted, which format it came
+  in (`yuv420p`, say). A decoder that never had the hardware (the CPU was asked for, the
+  machine has no device, a fall back reopened it there) did not refuse anything and says
+  nothing; neither does a first picture that came from the hardware. The rule is the pure
+  `SoftwareVideoDecoder.refusalName(openedWithHardware:firstFrameFormat:)`. A film has no
+  event.
+
+  Pinned by `LiveStartRouteTests`: the rule on its own; a real decode of the committed
+  progressive fixture that is not refused, and of the interlaced-coded one that **is** on
+  this Mac's VideoToolbox, told once with the format libavcodec itself decodes it in; and
+  the pipeline's closure that turns the decoder's report into the event. One mutant is
+  red: the rule always answering nothing.
+
+  *What is not shown.* The real-refusal test needs a VideoToolbox H.264 decoder that
+  refuses the interlaced fixture; it is skipped where there is none, and where the
+  machine accepts that stream it fails its precondition instead of passing. Nothing ran
+  on a device.
+
+- **VideoToolbox gets one more try on the first picture, and the join starts again (`LiveEvent.hardwareRetried(code:)`).**
+  When the hardware decode of a **live** source fails on its very first picture and the
+  start budget has room for it (`LiveStartBudget.allowsHardwareRetry`: at least 1.5 s
+  before the budget's deadline; always, when the host set no budget), the decoder is
+  opened with the hardware once more instead of falling back to the CPU at once, and
+  the host is told with `hardwareRetried(code:)` (libavcodec's code of the failing call),
+  instead of `decoderFellBackToCPU`, never both for one failure. The premise is that the
+  failure of a first picture is often the set-up on a keyframe the decoder was started
+  blind on and not a verdict on the stream; that is the reason for the change and was
+  not measured on a device. The packet that failed is gone and the new decoder has never
+  seen the parameter sets, so the **join begins again** (`rejoinVideo`): the pipeline
+  waits for the next keyframe, with the parameter-set rule of the first start.
+
+  What does not change: the second failure, a failure that comes after a picture, one
+  that comes too late for the budget, and a film all take the fall back to the CPU as
+  before (`decoderFellBackToCPU`, once, `recoverFromHardwareFailure(code:)` and its three
+  call sites). What is new for a live source is that the CPU fall back also starts the
+  join again, for the same reason; a film's reopened decoder is simply fed on, as it
+  always was. A source that does not join (`skipUndecodableBeforeFirstKeyframe` off) is
+  not made to.
+
+  Pinned by `LiveStartRetryTests`: the decoder's seam with codes of the test's own (one
+  retry, said, then the fall back; none before a budget that is spent; none after a
+  picture; none for a film), and the real thing through the pipeline - a transport
+  stream whose first keyframe's slice is damaged so that VideoToolbox fails on it:
+  retried once, joined again at the second keyframe, the picture that comes is the
+  second keyframe's and the skipped packets add up; with the second keyframe damaged too
+  the fall back follows and the picture comes from the CPU at the third. Two mutants
+  are red: the join flag not set after a reopen, and the retry not limited to once
+  (plus the decoder's own flag not set, on both paths).
+
+  *What is not shown.* The failure is made by damaging a slice, which is one way a
+  hardware decode fails on a first picture; whether the failures of real channels are of
+  this kind is not examined. The VideoToolbox parts are skipped on a machine without it.
+  Nothing ran on a device.
+
+- **A live join that does not start a decoder on a keyframe it cannot decode: parameter sets in the keyframe, a wait that ends, and a start budget.**
+  A stream whose probe ended before its first SPS and PPS came (a channel entered
+  mid-GOP) has `extradata_size` 0, so its decoder has no parameter sets of its own, and
+  the join used to start it on any keyframe-flagged packet - one that carries none either
+  starts it blind (VideoToolbox cannot even be set up on it). For a live H.264 or HEVC
+  source in that state the join now passes over the keyframes that do not carry them
+  (SPS and PPS; the VPS too for HEVC) and starts at the first one that does. The keyframe
+  flag stays the first condition, as it always was. A film, a stream whose probe found its
+  parameter sets, a codec without NAL units, and a packet whose bytes cannot be read
+  (not Annex B: a length-prefixed Matroska packet, an empty one) keep the old rule, the
+  flag alone.
+
+  The wait has an end, and the end is a **named failure**: `Failure.noParameterSets`,
+  thrown when `LiveTuning.parameterSetWaitMilliseconds` (3000 by default; `0` turns the
+  rule off) have passed since the first video packet - or at the deadline of the host's
+  start budget if that is earlier. The budget (`LiveTuning.startBudgetMilliseconds`, 0 =
+  none; counted from the host's own start of the load, `load(probed:...loadStartedAt:)`)
+  puts the deadline a second before it ends, so that the failure comes before the host's
+  own "no picture yet" limit instead of after it, where the log would show its collective
+  timeout and not the cause. The keyframes passed over for this reason are counted
+  (`skippedForParameterSets`) and said once, before the join ends, as
+  `LiveEvent.skippedWaitingForParameterSets(count:)`, and nothing is said when there were
+  none. The clock is a seam (`Timing.now`, the monotonic one), read for a live source only.
+
+  Pinned by `LiveStartJoinTests`: the rule per packet on bytes (SPS only, PPS only,
+  neither, both; HEVC's VPS; a non-keyframe with parameter sets), the budget's
+  arithmetic, and the join through a loopback relay (a live channel is not seekable, and
+  a pipeline that loads a file rewinds it and starts elsewhere) with the first keyframe's
+  parameter sets taken out: the first picture is the second keyframe's, the skipped
+  packets and the keyframes passed over are counted, the same bytes with the parameter
+  sets in the probe are joined at the first keyframe, a wait of zero is the old rule, a
+  film reads no clock and waits for nothing, and on a clock the test holds the wait ends
+  exactly three seconds after the first video packet - or, with a budget of 6 s and a
+  probe of 2.5 s, at 5.0 s after the host's start, before the host's 6 s. Three mutants
+  are red: the rule removed, the limit removed, the deadline ignored.
+
+  *What is not shown.* The streams without parameter sets are made by turning the SPS and
+  PPS of a fixture's keyframes into filler data in place; a real channel entered
+  mid-GOP is not examined, and the values 3000 and 6000 are the brief's, not measured on
+  a device. Nothing ran on a device.
+
+- **The host's log says what the first packet held: `LiveEvent.firstAccessUnit(key:idr:sps:pps:byteCount:)`.**
+  Once per start of a live source, for the first video packet the decoder is given (the
+  same packet as `firstStartablePacket` when the join waited for a keyframe): whether it
+  is flagged as a keyframe, whether it holds an IDR picture, an SPS and a PPS, and its
+  size. A stream's first picture is where a start goes wrong, and until now the log could
+  not tell a keyframe that carried the parameter sets from one that did not. The scan
+  (`AnnexBScan`, internal and pure) reads the NAL headers of **one** packet - H.264's type
+  in the low five bits, HEVC's in bits 1 to 6 - never a payload and never a later packet,
+  so it costs one pass over one packet per start.
+
+  Bytes that are not Annex B (a start code must open within the first 16 bytes) are
+  reported as not looked at: `idr`, `sps` and `pps` are `false` there, which means "not
+  seen", and the join rule above falls back to the flag alone for them. A codec with no
+  NAL units (MPEG-2, VP9) reports no flags either. A film has no event.
+
+  Pinned by `AnnexBScanTests` (the NAL types of both codecs, three- and four-byte start
+  codes, a stray leading byte, truncation, a header with its forbidden bit set, the limit
+  of 32 recorded types, a large packet) and `LiveStartEventsTests` (the event through the
+  pipeline: the keyframe the join starts on, a join that does not wait, a source that is
+  not Annex B, and a film that reports nothing). One mutant is red: an SPS read as a PPS.
+
+  *What is not shown.* Nothing ran on a device. `LiveGateTests`' exact-order lists now
+  carry the event, with the numbers of the measurement blanked (`EventLog.moments`), so
+  that an order test does not need to know how big a fixture's first keyframe is.
+
 - **The host is told when VideoToolbox is given up on: `LiveEvent.decoderFellBackToCPU(code:)`.**
   When a hardware decode fails, `SoftwareVideoDecoder` reopens on the CPU and goes
   on - and said nothing, so a channel that went from the hardware to the CPU could

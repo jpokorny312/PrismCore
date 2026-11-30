@@ -122,6 +122,14 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         case noDecodableStream
         /// A renderer kept failing after being flushed and re-primed.
         case rendererFailed
+        /// A live join waited for a keyframe that carries the parameter sets (SPS and
+        /// PPS; VPS too for HEVC) and none came within `LiveTuning.parameterSetWaitMilliseconds`
+        /// of the first video packet, or within the start budget's deadline
+        /// (`LiveTuning.startBudgetMilliseconds`): the stream's probe found none either, so a
+        /// decoder started anywhere else would be started blind. **Live only.** The
+        /// real cause of "no picture", said before the host's own picture limit
+        /// reports a timeout that names none.
+        case noParameterSets
 
         public var description: String {
             switch self {
@@ -129,6 +137,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             case .notLoaded: return "load(url:) has not run"
             case .noDecodableStream: return "no decodable video or audio stream in the source"
             case .rendererFailed: return "a renderer failed repeatedly; flushing and re-priming did not recover it"
+            case .noParameterSets: return "no parameter sets in the first seconds of the picture"
             }
         }
     }
@@ -376,7 +385,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// Time, behind a seam: the gate's timer and the feed loop's sleep.
     private let timing: Timing
 
-    /// The two things this pipeline asks the clock of the world for. A seam
+    /// The things this pipeline asks the clock of the world for. A seam
     /// because a test cannot wait for a gate's 1.5 s, or measure whether a loop
     /// slept, without it; the shipping value is `real`.
     struct Timing {
@@ -384,6 +393,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         var after: (_ milliseconds: Int, _ work: @escaping @Sendable () -> Void) -> Void
         /// Sleep the calling thread for `milliseconds`.
         var pause: (_ milliseconds: Int) -> Void
+        /// The monotonic clock, in nanoseconds: `DispatchTime.now().uptimeNanoseconds`,
+        /// the clock a host takes the start of a load on (`load(probed:...loadStartedAt:)`)
+        /// and the one the start budget's deadline is kept on. A default, so that a seam
+        /// that sets only the two above (a test's) keeps the real clock.
+        var now: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
 
         static let real = Timing(
             after: { milliseconds, work in
@@ -449,6 +463,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private var audioDecoder: SoftwareAudioDecoder?
     private var videoStreamIndex: Int32 = -1
     private var audioStreamIndex: Int32 = -1
+    /// How the selected video stream's packets are scanned for NAL units
+    /// (`AnnexBScan`), `nil` for a codec that has none to look into. Set in
+    /// `makeDecoders`.
+    private var videoScanCodec: AnnexBScan.Codec?
 
     /// A live join is still in progress (`LiveTuning.skipUndecodableBeforeFirstKeyframe`).
     /// Video: no packet has reached the decoder yet that it could start from —
@@ -458,6 +476,24 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// (set in `makeDecoders`, feed-queue confined); a film never has either.
     private var joiningVideo = false
     private var joiningAudio = false
+    /// The video join must start on a keyframe packet that **carries the parameter
+    /// sets**: the stream is H.264 or HEVC, its probe left no extradata (the analysis
+    /// ended before the first parameter sets came), and the tuning's wait is on
+    /// (`LiveTuning.parameterSetWaitMilliseconds`). A decoder started on a keyframe
+    /// that has none has never seen them. Set in `makeDecoders`; a film never has it.
+    private var joinNeedsParameterSets = false
+    /// When the first video packet of the join came, on `timing.now`'s clock: what the
+    /// wait for parameter sets is counted from. `nil` until that packet comes (and
+    /// again when the join is armed anew).
+    private var parameterSetWaitStartedAt: UInt64?
+    /// Live H.264 only: the decoder's route was decided by the stream's SPS
+    /// (`routeByParameterSets`), from the extradata when the decoder was made or else from
+    /// the first packet it is given. Decided once; a stream whose SPS could not be read
+    /// never is, and goes on as it always did.
+    private var routedByParameterSets = false
+    /// What was decided, until it is said (`reportRoute`): the extradata's decision is made at
+    /// the load and said with the first packet, right behind `firstAccessUnit`.
+    private var pendingRouteEvent: LiveEvent?
     /// The most invalid audio packets a join may drop. A join costs the packet or
     /// two that begin mid-frame; an audio stream that goes on being rejected is
     /// not joining, it is broken, and it must fail like a film's would instead
@@ -467,13 +503,23 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// or a test reads it from another thread.
     private var storedSkippedVideoPackets = 0
     private var storedDroppedAudioPackets = 0
+    /// Of the skipped video packets, the keyframes the join passed over because they
+    /// carried no parameter sets (`joinNeedsParameterSets`): the one case in which the
+    /// rule before them would have started. Under `stateLock`, like the two above.
+    private var storedSkippedForParameterSets = 0
+    /// When the load began, on `timing.now`'s clock: the host's own start of it when
+    /// it gave one (`load(probed:...loadStartedAt:)`), else this pipeline's. What the
+    /// start budget's deadline is counted from. Feed-queue confined, set by `load`.
+    private var loadStartReference: UInt64 = 0
 
     /// What a live start has told the host so far (`LiveEvent`): each of these
     /// goes from `false` to `true` once, on the feed queue, and never for a film.
     private var reportedFirstStartablePacket = false
+    private var reportedFirstAccessUnit = false
     private var reportedFirstPictureDecoded = false
     private var reportedFirstPictureEnqueued = false
     private var reportedSkippedPackets = false
+    private var reportedSkippedForParameterSets = false
     /// Audio buffers that reached the renderer behind a running clock, until the
     /// first one in time (`LiveEvent.audioLate`); `audioLateSettled` once that
     /// buffer has come and the run, if there was one, has been reported.
@@ -655,8 +701,18 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     ///   and the best stream plays, as it always did; the caller is not told
     ///   here, `selectedAudioStreamIndex` says what was chosen. `nil`: the best
     ///   stream, as for every film.
-    public func load(probed: ProbedSource, startAt: CMTime? = nil, audioStreamIndex: Int? = nil) throws {
-        try load(startAt: startAt, audioStreamIndex: audioStreamIndex) {
+    /// - Parameter loadStartedAt: **live only** - when the host began the load that
+    ///   this call is the second half of (its probe was the first), on the monotonic
+    ///   clock the pipeline reads: `DispatchTime.now().uptimeNanoseconds`. The start
+    ///   budget (`LiveTuning.startBudgetMilliseconds`) is counted from it, because
+    ///   the host's own limit for "no picture yet" is - and the probe's 2 to 2.5 s
+    ///   are inside that limit. `nil`: the budget is counted from this call. A film,
+    ///   and a tuning with no budget, ignore it.
+    public func load(
+        probed: ProbedSource, startAt: CMTime? = nil, audioStreamIndex: Int? = nil,
+        loadStartedAt: UInt64? = nil
+    ) throws {
+        try load(startAt: startAt, audioStreamIndex: audioStreamIndex, loadStartedAt: loadStartedAt) {
             if let adopted = probed.consumeContext() {
                 try adoptInput(adopted, from: probed)
             } else {
@@ -666,9 +722,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         }
     }
 
-    private func load(startAt: CMTime?, audioStreamIndex: Int?, opening open: () throws -> Void) throws {
+    private func load(
+        startAt: CMTime?, audioStreamIndex: Int?, loadStartedAt: UInt64? = nil,
+        opening open: () throws -> Void
+    ) throws {
         try feedQueue.sync {
             guard input == nil, !stopped else { throw Failure.alreadyLoaded }
+            // Live only: a film has no start budget, and reads no clock for one.
+            loadStartReference = live == nil ? 0 : (loadStartedAt ?? timing.now())
+            joinNeedsParameterSets = false
+            parameterSetWaitStartedAt = nil
             setState(.loading)
             do {
                 try open()
@@ -1215,6 +1278,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         stateLock.withLock { (storedSkippedVideoPackets, storedDroppedAudioPackets) }
     }
 
+    /// Of `skippedPackets.video`, the keyframes the join passed over because they
+    /// carried no parameter sets (`joinNeedsParameterSets`). Always 0 for a film, and
+    /// for a stream whose probe found its parameter sets.
+    var skippedForParameterSets: Int {
+        stateLock.withLock { storedSkippedForParameterSets }
+    }
+
     /// The analysis caps the loaded format context holds, read back from
     /// libavformat: what an open's options *asked for* (`SourceOpenTuning`) and
     /// what the context ended up with are two claims, and a test needs the second.
@@ -1253,10 +1323,17 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// wiring. `false` when there is no video decoder. For tests.
     func decodeVideoPacketForTesting(_ packet: UnsafeMutablePointer<AVPacket>) throws -> Bool {
         try feedQueue.sync {
-            guard let videoDecoder else { return false }
-            try videoDecoder.decode(packet, emit: acceptVideo)
+            guard videoDecoder != nil else { return false }
+            try decodeVideoPacket(packet)
             return true
         }
+    }
+
+    /// Whether the video join is (again) looking for its start: no packet has been
+    /// handed to the decoder since the join began or since it was begun anew after a
+    /// hardware failure (`rejoinVideo`). For tests.
+    var joiningVideoForTesting: Bool {
+        feedQueue.sync { joiningVideo }
     }
 
     /// The live start gate, `nil` for a film. For tests.
@@ -1410,22 +1487,49 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         packet = allocated
     }
 
+    /// What a live source's video decoder tells the pipeline, as closures, which turn
+    /// into the host's events (`LiveEvent`). Only a live source has them: a film's
+    /// decoder is told to say nothing, so a film has no closure and no event. Each
+    /// holds the pipeline **weakly**: the decoder is the pipeline's, and a closure
+    /// must not make the pipeline its own owner.
+    struct LiveDecoderCallbacks {
+        /// VideoToolbox was given up on and the stream goes on in software.
+        let fellBackToCPU: @Sendable (Int32) -> Void
+        /// VideoToolbox failed on the first picture and was opened once more.
+        let retriedHardware: @Sendable (Int32) -> Void
+        /// Whether that retry still fits the host's start budget: it costs the time to the
+        /// next keyframe, so it is made only if it ends before the deadline with room to spare.
+        let mayRetryHardware: @Sendable () -> Bool
+        /// The decoder was opened with VideoToolbox and the first picture came in software
+        /// (the argument is the pixel format's name).
+        let refusedHardware: @Sendable (String) -> Void
+    }
+
+    private func makeLiveDecoderCallbacks() -> LiveDecoderCallbacks? {
+        guard live != nil else { return nil }
+        return LiveDecoderCallbacks(
+            fellBackToCPU: { [weak self] code in self?.emit(.decoderFellBackToCPU(code: code)) },
+            retriedHardware: { [weak self] code in self?.emit(.hardwareRetried(code: code)) },
+            mayRetryHardware: { [weak self] in
+                guard let self else { return false }
+                return LiveStartBudget.allowsHardwareRetry(at: self.timing.now(), deadline: self.startDeadline)
+            },
+            refusedHardware: { [weak self] format in self?.emit(.hardwareRefused(pixelFormat: format)) }
+        )
+    }
+
+    /// The closures a video decoder of this pipeline is given - the pipeline's side of
+    /// what the decoder reports - so that a test can call them without a hardware decode
+    /// that fails or refuses on cue. `nil` for a film. For tests.
+    var liveDecoderCallbacksForTesting: LiveDecoderCallbacks? { makeLiveDecoderCallbacks() }
+
     private func makeDecoders(audioStreamIndex requestedAudioStream: Int?) throws {
         guard let input else { throw Failure.notLoaded }
 
         let video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
         if video >= 0, let stream = input.pointee.streams[Int(video)] {
             do {
-                // Live only: a film's decoder is told to say nothing, so a film
-                // has no closure and no event. Weak: the decoder is the
-                // pipeline's, and the closure must not make the pipeline its own
-                // owner.
-                var reportFallback: (@Sendable (Int32) -> Void)?
-                if live != nil {
-                    reportFallback = { [weak self] code in
-                        self?.emit(.decoderFellBackToCPU(code: code))
-                    }
-                }
+                let callbacks = makeLiveDecoderCallbacks()
                 // Declared interlaced → run the deinterlacer. Routing only
                 // sends *verified* interlaced sources here, so this mostly
                 // agrees with the probe; when a host loads the pipeline
@@ -1445,9 +1549,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                     allowHardware: allowHardwareDecode,
                     deinterlace: declaredInterlaced,
                     live: live,
-                    onHardwareFallback: reportFallback
+                    onHardwareFallback: callbacks?.fellBackToCPU,
+                    onHardwareRetry: callbacks?.retriedHardware,
+                    mayRetryHardware: callbacks?.mayRetryHardware,
+                    onHardwareRefused: callbacks?.refusedHardware
                 )
                 videoStreamIndex = video
+                videoScanCodec = Self.scanCodec(for: stream.pointee.codecpar.pointee.codec_id)
                 timeline.attach(videoSink)
             } catch {
                 // No decoder for this video codec in this build. Audio-only
@@ -1457,6 +1565,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 videoDecoder = nil
                 videoStreamIndex = -1
             }
+        }
+
+        // A live H.264 stream whose extradata carries its SPS is routed by it now, before any
+        // packet: the decoder that is about to be fed is the one the stream needs.
+        if live != nil, videoDecoder != nil, let stream = input.pointee.streams[Int(videoStreamIndex)] {
+            try routeByExtradata(of: stream)
         }
 
         var audio = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, nil, 0)
@@ -1492,6 +1606,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         if live?.skipUndecodableBeforeFirstKeyframe == true {
             joiningVideo = videoDecoder != nil
             joiningAudio = audioDecoder != nil
+            // A stream the probe left without its parameter sets cannot be joined at
+            // just any keyframe (`joinNeedsParameterSets`). The stream's own
+            // `extradata_size` is the probe's answer; the tuning's wait is the switch.
+            if joiningVideo, let live, live.parameterSetWaitMilliseconds > 0,
+               let stream = input.pointee.streams[Int(videoStreamIndex)] {
+                let parameters = stream.pointee.codecpar.pointee
+                joinNeedsParameterSets = Self.joinNeedsParameterSets(
+                    codec: parameters.codec_id, extradataSize: Int(parameters.extradata_size)
+                )
+            }
         }
         // A live clock waits for the audio to meet the picture, which a source
         // with one of the two has nothing to wait for.
@@ -1687,12 +1811,107 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     }
 
     /// Live only: a video packet is about to go to the decoder. The first one
-    /// flagged as a keyframe is the first a decoder can start from.
-    private func noteVideoPacket(_ packet: UnsafeMutablePointer<AVPacket>) {
-        guard !reportedFirstStartablePacket, (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0 else { return }
-        reportedFirstStartablePacket = true
-        emit(.firstStartablePacket)
-        reportJoinIfOver()
+    /// flagged as a keyframe is the first a decoder can start from; the first one
+    /// of all is the one the log says what it held (`LiveEvent.firstAccessUnit`) -
+    /// the same packet when the join waited for a keyframe, which is the usual case.
+    private func noteVideoPacket(_ packet: UnsafeMutablePointer<AVPacket>) throws {
+        let startable = !reportedFirstStartablePacket && (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
+        if startable {
+            reportedFirstStartablePacket = true
+            emit(.firstStartablePacket)
+        }
+        try noteFirstAccessUnit(packet)
+        if startable { reportJoinIfOver() }
+    }
+
+    /// Live only: says once what the first packet the decoder is given holds. The
+    /// scan is of the bytes of that one packet, never of a later one: a stream's
+    /// first picture is where a start goes wrong, and a line per packet would be a
+    /// cost on every one for the sake of the first.
+    private func noteFirstAccessUnit(_ packet: UnsafeMutablePointer<AVPacket>) throws {
+        guard !reportedFirstAccessUnit else { return }
+        reportedFirstAccessUnit = true
+        let summary = scan(packet)
+        emit(.firstAccessUnit(
+            key: (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0,
+            idr: summary?.hasIDR ?? false, sps: summary?.hasSPS ?? false, pps: summary?.hasPPS ?? false,
+            byteCount: Int(packet.pointee.size)
+        ))
+        // The packet is not decoded yet (the caller decodes it after this returns), so a stream
+        // whose SPS only this packet carries is routed before its first decode.
+        try routeByAccessUnit(Self.bytes(of: packet))
+    }
+
+    /// The bytes of a packet, an empty buffer for one with none.
+    private static func bytes(of packet: UnsafeMutablePointer<AVPacket>) -> UnsafeBufferPointer<UInt8> {
+        guard let data = packet.pointee.data, packet.pointee.size > 0 else {
+            return UnsafeBufferPointer(start: nil, count: 0)
+        }
+        return UnsafeBufferPointer(start: UnsafePointer(data), count: Int(packet.pointee.size))
+    }
+
+    /// Live H.264 only: the route by the SPS in the stream's **extradata** (an MP4 or Matroska
+    /// file's `avcC`, or the Annex B record a probe extracted from a transport stream). A stream
+    /// the probe found no extradata for, and one whose SPS cannot be read, is decided - or not -
+    /// by the first packet (`routeByAccessUnit`).
+    private func routeByExtradata(of stream: UnsafeMutablePointer<AVStream>) throws {
+        guard videoScanCodec == .h264 else { return }
+        let parameters = stream.pointee.codecpar.pointee
+        guard let extradata = parameters.extradata, parameters.extradata_size > 0 else { return }
+        try routeByParameterSets(AnnexBScan.firstSPS(inExtradata: UnsafeBufferPointer(
+            start: UnsafePointer(extradata), count: Int(parameters.extradata_size)
+        )))
+    }
+
+    /// Live H.264 only: the route by the SPS in the **first access unit the decoder is given**
+    /// - for a stream whose probe ended before the first parameter sets came, the join's
+    /// keyframe is the first place they are - and then says what has been decided
+    /// (`reportRoute`), whichever way it was decided: right behind `firstAccessUnit`, before the
+    /// first picture.
+    private func routeByAccessUnit(_ bytes: UnsafeBufferPointer<UInt8>) throws {
+        if !routedByParameterSets, videoScanCodec == .h264 {
+            try routeByParameterSets(AnnexBScan.firstSPS(in: bytes))
+        }
+        reportRoute()
+    }
+
+    /// What the SPS says about the coding of the pictures decides the decoder's route
+    /// (`SoftwareVideoDecoder.routeForInterlacedCoding`): coded as fields, it is the CPU's,
+    /// with the deinterlacer, and VideoToolbox is never tried. A progressive stream is left
+    /// as it was, and an SPS that could not be read decides nothing.
+    private func routeByParameterSets(_ facts: H264SPSFacts) throws {
+        guard !routedByParameterSets, let interlacedCoding = facts.interlacedCoding,
+              let decoder = videoDecoder else { return }
+        routedByParameterSets = true
+        var hardwareOff = false
+        if interlacedCoding { hardwareOff = try decoder.routeForInterlacedCoding() }
+        pendingRouteEvent = .routedByParameterSets(
+            interlacedCoding: interlacedCoding, hardwareOff: hardwareOff, width: facts.width, height: facts.height
+        )
+    }
+
+    private func reportRoute() {
+        guard let event = pendingRouteEvent else { return }
+        pendingRouteEvent = nil
+        emit(event)
+    }
+
+    /// The NAL scan that fits a codec: H.264 and HEVC are the two whose parameter sets
+    /// travel in the stream; for any other codec there is nothing to look for.
+    static func scanCodec(for codec: AVCodecID) -> AnnexBScan.Codec? {
+        if codec == AV_CODEC_ID_H264 { return .h264 }
+        if codec == AV_CODEC_ID_HEVC { return .hevc }
+        return nil
+    }
+
+    /// What a video packet's bytes say about themselves (`AnnexBScan`), or `nil` for
+    /// a codec that has no NAL units to look into (MPEG-2, VP9) and a packet with no
+    /// bytes.
+    private func scan(_ packet: UnsafeMutablePointer<AVPacket>) -> AccessUnitSummary? {
+        guard let codec = videoScanCodec, let data = packet.pointee.data, packet.pointee.size > 0 else { return nil }
+        return AnnexBScan.summary(
+            of: UnsafeBufferPointer(start: UnsafePointer(data), count: Int(packet.pointee.size)), codec: codec
+        )
     }
 
     /// Live only: says once what the join did not feed to a decoder, when it is
@@ -1706,6 +1925,92 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         reportedSkippedPackets = true
         let skipped = skippedPackets
         emit(.skippedPackets(video: skipped.video, audio: skipped.audio))
+    }
+
+    /// Whether the join of a stream must find its parameter sets in the stream: H.264
+    /// and HEVC are the codecs whose parameter sets travel in the bitstream, and a
+    /// probe that found none (`extradata_size == 0`: its analysis ended before the
+    /// first came) has left the decoder without them.
+    static func joinNeedsParameterSets(codec: AVCodecID, extradataSize: Int) -> Bool {
+        scanCodec(for: codec) != nil && extradataSize == 0
+    }
+
+    /// The start budget of this load (`LiveTuning.startBudgetMilliseconds`), counted
+    /// from the host's own start of it (`load(probed:...loadStartedAt:)`).
+    private var startBudget: LiveStartBudget {
+        LiveStartBudget(loadStart: loadStartReference, budgetMilliseconds: live?.startBudgetMilliseconds ?? 0)
+    }
+
+    /// The budget's deadline, **while there is no picture**: it bounds a start and
+    /// nothing after it. A join begun anew after the first picture (`rejoinVideo`) has
+    /// its own limits, and a deadline that passed seconds ago is not one of them.
+    private var startDeadline: UInt64? {
+        reportedFirstPictureDecoded ? nil : startBudget.deadline
+    }
+
+    /// The join's rule for a video packet it is still looking for its start in
+    /// (`AnnexBScan.joinDecision`). Only a keyframe the rule is about is looked
+    /// into: a packet that is not one is passed over on its flag, as it always was.
+    private func joinDecision(for packet: UnsafeMutablePointer<AVPacket>) -> AnnexBScan.JoinDecision {
+        let isKeyframe = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
+        return AnnexBScan.joinDecision(
+            isKeyframe: isKeyframe, needsParameterSets: joinNeedsParameterSets,
+            summary: isKeyframe && joinNeedsParameterSets ? scan(packet) : nil, codec: videoScanCodec
+        )
+    }
+
+    /// The wait for a keyframe that carries the parameter sets ends - at
+    /// `parameterSetWaitMilliseconds` after the first video packet, or at the start
+    /// budget's deadline if that is earlier (`LiveStartBudget`) - and a join that has
+    /// not found one by then is a **named failure**. Without it the host's own limit
+    /// for "no picture yet" fires first, and the log shows its collective timeout
+    /// instead of the cause.
+    ///
+    /// Asked of the packets that are passed over, never of the one that joins: a
+    /// keyframe that does carry them and comes late is still a picture, and the host's
+    /// limit is the judge of whether it is too late.
+    private func failIfParameterSetWaitIsOver() throws {
+        guard joinNeedsParameterSets, let started = parameterSetWaitStartedAt, let live else { return }
+        let end = LiveStartBudget.parameterSetWaitEnd(
+            firstVideoPacketAt: started, waitMilliseconds: live.parameterSetWaitMilliseconds,
+            deadline: startDeadline
+        )
+        guard timing.now() >= end else { return }
+        reportSkippedForParameterSets()
+        throw Failure.noParameterSets
+    }
+
+    /// Live only: says once how many keyframes the join passed over for want of
+    /// parameter sets - when the video join ends, at the keyframe that joined or at the
+    /// failure of the wait - and says nothing when there were none.
+    private func reportSkippedForParameterSets() {
+        guard !reportedSkippedForParameterSets else { return }
+        let count = stateLock.withLock { storedSkippedForParameterSets }
+        guard count > 0 else { return }
+        reportedSkippedForParameterSets = true
+        emit(.skippedWaitingForParameterSets(count: count))
+    }
+
+    /// The one place a video packet goes to the decoder. A live source's decoder that
+    /// had to be reopened after a hardware failure says so (`consumeRejoin`), and the
+    /// join starts again.
+    private func decodeVideoPacket(_ packet: UnsafeMutablePointer<AVPacket>) throws {
+        try videoDecoder?.decode(packet, emit: acceptVideo)
+        if live != nil, videoDecoder?.consumeRejoin() == true { rejoinVideo() }
+    }
+
+    /// Live only: the decoder was reopened - VideoToolbox once more, or the CPU after
+    /// it gave up - and has never seen this stream's parameter sets; the packet that
+    /// failed was the one that carried them, and is gone. The join begins again, so
+    /// that the new decoder starts at a keyframe that carries what it needs (the rule
+    /// of `joinNeedsParameterSets` applies as it did to the first start) and not on
+    /// the pictures that follow, which refer to a keyframe it never saw. A source that
+    /// does not join (`LiveTuning.skipUndecodableBeforeFirstKeyframe` off) is not made
+    /// to start.
+    private func rejoinVideo() {
+        guard live?.skipUndecodableBeforeFirstKeyframe == true else { return }
+        joiningVideo = true
+        parameterSetWaitStartedAt = nil
     }
 
     /// Live only: what the host may read about the pictures the pipeline holds
@@ -1913,6 +2218,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                                 playResolution: SubtitleRenditionSet.playResolution(of: stream.pointee.codecpar, kind: kind))
         }
 
+        // A join that waits for parameter sets has an end (`failIfParameterSetWaitIsOver`),
+        // and it is looked for on every packet, not only the video ones: a source whose
+        // picture has gone quiet while its sound goes on must not hold the wait open.
+        if joiningVideo, Int32(packet.pointee.stream_index) != videoStreamIndex {
+            try failIfParameterSetWaitIsOver()
+        }
+
         switch Int32(packet.pointee.stream_index) {
         case videoStreamIndex:
             if joiningVideo {
@@ -1924,14 +2236,29 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // — what the decoder rejects after that is an error, as for a
                 // film. (A stream that never flags a keyframe shows no picture
                 // here; that is for the host's own no-picture limit to catch.)
-                guard (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0 else {
-                    stateLock.withLock { storedSkippedVideoPackets += 1 }
+                //
+                // A stream the probe left without parameter sets asks more of the
+                // keyframe: its bytes must carry them (`joinNeedsParameterSets`),
+                // and the keyframes that do not are skipped and counted - up to
+                // the wait's end, which is a named failure and not the host's
+                // collective timeout.
+                if joinNeedsParameterSets, parameterSetWaitStartedAt == nil {
+                    parameterSetWaitStartedAt = timing.now()
+                }
+                let decision = joinDecision(for: packet)
+                guard decision == .join else {
+                    stateLock.withLock {
+                        storedSkippedVideoPackets += 1
+                        if decision == .skipWaitingForParameterSets { storedSkippedForParameterSets += 1 }
+                    }
+                    try failIfParameterSetWaitIsOver()
                     return
                 }
                 joiningVideo = false
+                reportSkippedForParameterSets()
             }
-            if live != nil { noteVideoPacket(packet) }
-            try videoDecoder?.decode(packet, emit: acceptVideo)
+            if live != nil { try noteVideoPacket(packet) }
+            try decodeVideoPacket(packet)
         case audioStreamIndex:
             if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {
                 // Dropped while joining. Past the cap this is not a join any more.
@@ -1955,6 +2282,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         if live != nil, !reportedFirstPictureDecoded {
             reportedFirstPictureDecoded = true
             emit(.firstPictureDecoded)
+            // What the picture itself says about its fields and its size, from the decoder,
+            // which read it off the decoded frame (`firstPictureFields`). Right behind the
+            // moment, once, and nothing waits for it.
+            if let facts = videoDecoder?.firstPicture { emit(facts.event) }
         }
         // A track switch's rewind re-decodes frames the renderer already
         // holds; re-enqueuing them would make the video path a participant in

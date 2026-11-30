@@ -116,6 +116,23 @@ final class SoftwareVideoDecoder {
     /// feed queue takes no lock and nothing can race it; `nil` for a decoder
     /// whose owner has no use for the news (a film, or a test).
     private let onHardwareFallback: (@Sendable (Int32) -> Void)?
+    /// Told, with libavcodec's error code, that VideoToolbox failed on the first
+    /// picture and was **opened once more** (`recoverFromHardwareFailure`). Same rules
+    /// as `onHardwareFallback`; `nil` for a film.
+    private let onHardwareRetry: (@Sendable (Int32) -> Void)?
+    /// Asked, on the feed queue, whether a retry of VideoToolbox still fits the host's
+    /// start budget (`LiveStartBudget.allowsHardwareRetry`); `nil` asks nobody and
+    /// allows it. Only asked for a live source's decoder that failed before its
+    /// first picture.
+    private let mayRetryHardware: (@Sendable () -> Bool)?
+    /// Told, once, the name of the first picture's pixel format when the decoder was
+    /// **opened with VideoToolbox** and that picture came in software
+    /// (`refusalName`): libavcodec's `get_format` falls back to the software format
+    /// without an error when the hardware cannot be set up for a stream, so no
+    /// fallback is ever reported and the route silently becomes the CPU's. Called on
+    /// the thread that feeds the decoder, while the first picture is handled and
+    /// before it is emitted, under no lock of the decoder's; `nil` for a film.
+    private let onHardwareRefused: (@Sendable (String) -> Void)?
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var hardwareDeviceContext: UnsafeMutablePointer<AVBufferRef>?
@@ -127,7 +144,9 @@ final class SoftwareVideoDecoder {
 
     /// Whether decoded frames pass through a deinterlacer before they become
     /// sample buffers — and, when they do, which one (see `gpuDeinterlaceName`).
-    private let wantsDeinterlace: Bool
+    /// Set at the init; a live source's decoder is turned on by the stream's own SPS
+    /// (`routeForInterlacedCoding`), before its first picture.
+    private(set) var wantsDeinterlace: Bool
 
     /// The VideoToolbox deinterlacer, when this FFmpeg build carries it.
     ///
@@ -159,6 +178,28 @@ final class SoftwareVideoDecoder {
     /// Latched once the hardware attempt has been abandoned, so a
     /// re-open never tries it again for this stream.
     private var hardwareAbandoned = false
+    /// How often VideoToolbox has been opened again after it failed on the first
+    /// picture: at most once per decoder (`recoverFromHardwareFailure`).
+    private var hardwareRetries = 0
+    /// A picture has come out of the decoder: what separates a hardware decode that
+    /// failed **on the first picture** (worth one more try, and a join of its own)
+    /// from one that failed in the middle of a stream that was playing.
+    private var producedPicture = false
+    /// Live only: the decoder was reopened after a hardware failure, so it has never
+    /// seen this stream's parameter sets or a keyframe of it, and the packet that
+    /// failed is gone. The owner starts the join again at the next keyframe
+    /// (`consumeRejoin`). Never set for a film, whose reopened decoder is simply fed on.
+    private(set) var needsRejoin = false
+    /// The codec context in use was opened with VideoToolbox attached (the device was
+    /// made and the `get_format` hook is in): what a first picture in software is a
+    /// refusal of. Set by every open, so a reopen on the CPU clears it.
+    private var openedWithHardware = false
+    /// The first picture has been looked at (`noteFirstPicture`): once per decoder.
+    private var noticedFirstPicture = false
+    /// What the first picture the decoder produced says about its fields and its size,
+    /// read off the decoded frame before anything is done with it. `nil` until a
+    /// picture has come out, and always `nil` for a film (nothing reads it there).
+    private(set) var firstPicture: FirstPictureFacts?
 
     /// The live suffix of `routeDescription` (`" [low delay, 2 slice threads]"`),
     /// as a string made once per open of the codec context and read from any
@@ -286,6 +327,14 @@ final class SoftwareVideoDecoder {
     ///     CPU. It runs on the thread that feeds the decoder, **after** the CPU
     ///     context is open and under no lock of the decoder's, and must not
     ///     touch the decoder. `nil`: nobody is told.
+    ///   - onHardwareRetry: the same, for the one retry of VideoToolbox that a live
+    ///     source's decoder makes when the hardware fails on the first picture
+    ///     (called instead of `onHardwareFallback`, never both for one failure).
+    ///   - mayRetryHardware: asked before that retry whether the start budget has
+    ///     room for it (a retry costs the time to the next keyframe). `nil`: yes.
+    ///   - onHardwareRefused: told the pixel format's name when the decoder was opened
+    ///     with VideoToolbox and its first picture came in software (`refusalName`),
+    ///     before that picture is emitted. `nil`: nobody is told.
     init(
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
@@ -294,10 +343,16 @@ final class SoftwareVideoDecoder {
         allowHardware: Bool = true,
         deinterlace: Bool = false,
         live: LiveTuning? = nil,
-        onHardwareFallback: (@Sendable (Int32) -> Void)? = nil
+        onHardwareFallback: (@Sendable (Int32) -> Void)? = nil,
+        onHardwareRetry: (@Sendable (Int32) -> Void)? = nil,
+        mayRetryHardware: (@Sendable () -> Bool)? = nil,
+        onHardwareRefused: (@Sendable (String) -> Void)? = nil
     ) throws {
         self.live = live
         self.onHardwareFallback = onHardwareFallback
+        self.onHardwareRetry = onHardwareRetry
+        self.mayRetryHardware = mayRetryHardware
+        self.onHardwareRefused = onHardwareRefused
         self.codecID = codecpar.pointee.codec_id
         self.codecName = avcodec_get_name(codecID).map { String(cString: $0) } ?? "unknown"
         self.timeBase = timeBase
@@ -379,6 +434,7 @@ final class SoftwareVideoDecoder {
             }
         }
         route = wantsHardware ? .videoToolboxZeroCopy : .softwareCopy
+        openedWithHardware = wantsHardware
         // Frame threading is what makes CPU VP9/MPEG-2 keep up with real time
         // on a mobile core; 0 = "as many as the machine has". With the hwaccel
         // attached the CPU does no pixel work, and frame threads only add
@@ -515,6 +571,7 @@ final class SoftwareVideoDecoder {
             if try recoverFromHardwareFailure(code: result) { return false }
             throw FFmpegError(code: result, operation: "avcodec_receive_frame(video, EOF)")
         }
+        noteFirstPicture(frame)
         defer { av_frame_unref(frame) }
         if wantsDeinterlace {
             try filterAndEmit(frame, emit: emit)
@@ -537,6 +594,9 @@ final class SoftwareVideoDecoder {
         guard let context = codecContext else { return }
         avcodec_flush_buffers(context)
         eofSignalled = false
+        // A rejoin asked for by a failure before the flush is moot: the demuxer lands on a
+        // keyframe, and what it lands on is fed from the start.
+        needsRejoin = false
         teardownFilterGraph()
     }
 
@@ -560,6 +620,7 @@ final class SoftwareVideoDecoder {
                 if try recoverFromHardwareFailure(code: result) { return }
                 throw FFmpegError(code: result, operation: "avcodec_receive_frame(video)")
             }
+            noteFirstPicture(frame)
             defer { av_frame_unref(frame) }
             if wantsDeinterlace {
                 try filterAndEmit(frame, emit: emit)
@@ -568,6 +629,80 @@ final class SoftwareVideoDecoder {
                 try emit(sampleBuffer)
             }
         }
+    }
+
+    // MARK: - The first picture
+
+    /// What a live start learns from the first picture the decoder produced, once: that
+    /// a picture has come out (`producedPicture`, for every source), and for a live
+    /// source whether VideoToolbox was **refused** (the picture came in software
+    /// although the decoder was opened with the hardware) and what the picture says
+    /// about its fields and its size (`firstPicture`).
+    ///
+    /// Called on the decoded frame, before it is converted or filtered, so what is read
+    /// is what the decoder said and not what a later step made of it. Before the first
+    /// picture is emitted, so a refusal is told before the picture it is about. Internal,
+    /// not private, for the tests that hand it frames of their own.
+    func noteFirstPicture(_ decoded: UnsafeMutablePointer<AVFrame>) {
+        producedPicture = true
+        guard live != nil, !noticedFirstPicture else { return }
+        noticedFirstPicture = true
+        firstPicture = Self.pictureFacts(
+            flags: decoded.pointee.flags, width: decoded.pointee.width, height: decoded.pointee.height
+        )
+        if let name = Self.refusalName(
+            openedWithHardware: openedWithHardware,
+            firstFrameFormat: AVPixelFormat(rawValue: decoded.pointee.format)
+        ) {
+            onHardwareRefused?(name)
+        }
+    }
+
+    /// The name of the pixel format a first picture came in when that is a **refusal of
+    /// VideoToolbox**, `nil` when it is not: a decoder opened with the hardware whose
+    /// first frame is not a VideoToolbox frame. A decoder that never had the hardware
+    /// (the CPU was asked for, the device could not be made, or a fallback reopened it
+    /// there) did not refuse anything, and a frame that is VideoToolbox's is the route
+    /// working. Pure, so the rule is tested without a stream the hardware refuses.
+    ///
+    /// Why this is not already known: libavcodec's `get_format` hook (see
+    /// `attachHardwareDevice`) answers with the software format when the hwaccel
+    /// declines a stream - H.264 coded as fields (`frame_mbs_only_flag` 0) is the case
+    /// seen - and decoding goes on without an error, so `onHardwareFallback` is never
+    /// told. Only the first frame's format shows it.
+    static func refusalName(openedWithHardware: Bool, firstFrameFormat: AVPixelFormat) -> String? {
+        guard openedWithHardware, firstFrameFormat != AV_PIX_FMT_VIDEOTOOLBOX else { return nil }
+        return av_get_pix_fmt_name(firstFrameFormat).map { String(cString: $0) } ?? "unknown"
+    }
+
+    /// What the first decoded picture says about its fields and its size (E2): the
+    /// interlaced and top-field-first flags the decoder set on the frame, and the
+    /// frame's own width and height, which are the **cropped** size (a 1088-line coded
+    /// picture with a bottom crop is 1080 here).
+    struct FirstPictureFacts: Equatable, Sendable {
+        /// `AV_FRAME_FLAG_INTERLACED`: the picture is made of two fields.
+        let interlaced: Bool
+        /// `AV_FRAME_FLAG_TOP_FIELD_FIRST`, as libavcodec set it. Only means something
+        /// for an interlaced picture; it is reported as it is, not hidden for a
+        /// progressive one, because a measurement that is tidied up is not one.
+        let topFieldFirst: Bool
+        let width: Int
+        let height: Int
+
+        /// The event the host is told: this and nothing else.
+        var event: LiveEvent {
+            .firstPictureFields(interlaced: interlaced, topFieldFirst: topFieldFirst, width: width, height: height)
+        }
+    }
+
+    /// The mapping from what libavcodec put on a frame to what is reported. Pure.
+    static func pictureFacts(flags: Int32, width: Int32, height: Int32) -> FirstPictureFacts {
+        FirstPictureFacts(
+            interlaced: flags & AV_FRAME_FLAG_INTERLACED != 0,
+            topFieldFirst: flags & AV_FRAME_FLAG_TOP_FIELD_FIRST != 0,
+            width: Int(width),
+            height: Int(height)
+        )
     }
 
     // MARK: - Deinterlacing
@@ -747,17 +882,93 @@ final class SoftwareVideoDecoder {
     /// If we were on the hardware route, abandon it and reopen in software.
     /// Returns true when the caller should treat the failing call as handled.
     ///
+    /// **A live source gets one more try first**, when the hardware fails on its
+    /// very first picture (`producedPicture`) and the host's start budget has room
+    /// for it (`mayRetryHardware`): the failure of a first picture is more often the
+    /// decoder's set-up on a keyframe it was started blind on than a verdict on the
+    /// stream, and the rejoin that follows (`needsRejoin`) starts it again at a
+    /// keyframe that carries what it needs. Once per decoder; the second failure,
+    /// one that comes too late for the budget, and one in the middle of a stream
+    /// that was playing are the fallback below, as before.
+    ///
+    /// In both cases the failing packet is gone and the new context has never seen
+    /// the stream's parameter sets, so a live source's owner is told to join again
+    /// (`needsRejoin`). A film's reopened decoder is simply fed on, as it always was.
+    ///
     /// - Parameter code: the error the failing libavcodec call returned. It is
-    ///   what the owner is told (`onHardwareFallback`) when the fallback happens,
-    ///   so that the cost of VideoToolbox giving up reaches a log with its reason;
-    ///   every call site passes the one it is looking at. A call that finds the
-    ///   decoder already on the CPU (or never on the hardware) is not a fallback
-    ///   and reports nothing. Internal, not private, for the test that calls the
-    ///   seam with a code of its own.
+    ///   what the owner is told (`onHardwareFallback`, or `onHardwareRetry`) when the
+    ///   fallback or the retry happens, so that the cost of VideoToolbox giving up
+    ///   reaches a log with its reason; every call site passes the one it is looking
+    ///   at. A call that finds the decoder already on the CPU (or never on the
+    ///   hardware) is not a fallback and reports nothing. Internal, not private, for
+    ///   the test that calls the seam with a code of its own.
     func recoverFromHardwareFailure(code: Int32) throws -> Bool {
         guard route == .videoToolboxZeroCopy, !hardwareAbandoned else { return false }
+        if live != nil, !producedPicture, hardwareRetries == 0, mayRetryHardware?() ?? true {
+            hardwareRetries += 1
+            try reopenContext(hardware: true)
+            needsRejoin = true
+            if route == .videoToolboxZeroCopy {
+                onHardwareRetry?(code)
+                return true
+            }
+            // The device could not be made this time: the context that opened is a CPU
+            // one, so what happened is the fallback after all, and is said as one.
+            hardwareAbandoned = true
+            onHardwareFallback?(code)
+            return true
+        }
         hardwareAbandoned = true
-        // The hardware context's description goes with it; the CPU one is made
+        try reopenContext(hardware: false)
+        if live != nil { needsRejoin = true }
+        // Said once the CPU context is open - a fallback that failed to open
+        // throws instead, and nothing fell back to anything - and from here, on
+        // the queue that feeds the decoder, outside every lock of this class:
+        // the owner may read what the decoder says about its route.
+        onHardwareFallback?(code)
+        return true
+    }
+
+    /// **Live only** (a film's decoder is never routed, and answers `false`): the stream's
+    /// own SPS says its pictures are coded as fields or with macroblock-adaptive frame/field
+    /// coding (`frame_mbs_only_flag` 0), which Apple's hardware decoder refuses - it answers
+    /// the first frame with an error, and libavcodec then falls back to software on its own,
+    /// without a word, after a start has been paid for on a decoder that cannot decode the
+    /// stream. This takes the hardware away **before the first decode**: the context is
+    /// reopened for the CPU (with the live slice threads, as every CPU reopen is), the
+    /// deinterlacer is turned on (the pictures are fields, whatever the container said about
+    /// them), and the hardware is not tried again for this stream.
+    ///
+    /// Nothing has been fed yet, so nothing is lost and no rejoin is asked for: the keyframe
+    /// the owner is about to hand over is the first this decoder sees.
+    ///
+    /// - Returns: whether the hardware was taken away - `false` for a decoder that was never on
+    ///   it (the CPU was asked for, or the machine has no VideoToolbox device), which only gets
+    ///   the deinterlacer.
+    @discardableResult
+    func routeForInterlacedCoding() throws -> Bool {
+        guard live != nil else { return false }
+        wantsDeinterlace = true
+        guard openedWithHardware, !hardwareAbandoned else { return false }
+        hardwareAbandoned = true
+        try reopenContext(hardware: false)
+        return true
+    }
+
+    /// Whether the owner has to start the join again, once: the flag is cleared by
+    /// the asking. The pipeline asks after every packet it hands the decoder.
+    func consumeRejoin() -> Bool {
+        let pending = needsRejoin
+        needsRejoin = false
+        return pending
+    }
+
+    /// Close the codec context (and the hardware device it holds) and open a new
+    /// one, for the hardware or for the CPU, on the parameters kept. The pixel shape
+    /// changes with the route, so neither the transfer nor the format description
+    /// survives.
+    private func reopenContext(hardware: Bool) throws {
+        // The hardware context's description goes with it; the new one is made
         // after the reopen below (and stays empty if that open fails).
         storeLiveDescription(from: nil)
         if codecContext != nil {
@@ -767,17 +978,9 @@ final class SoftwareVideoDecoder {
             av_buffer_unref(&hardwareDeviceContext)
         }
         formatSelection = nil
-        // The pixel shape changes with the route, so neither the transfer nor
-        // the format description survives.
         transfer = nil
         formatDescription = nil
-        try openContext(hardware: false)
-        // Said once the CPU context is open - a fallback that failed to open
-        // throws instead, and nothing fell back to anything - and from here, on
-        // the queue that feeds the decoder, outside every lock of this class:
-        // the owner may read what the decoder says about its route.
-        onHardwareFallback?(code)
-        return true
+        try openContext(hardware: hardware)
     }
 
     // MARK: - Frame → CMSampleBuffer
