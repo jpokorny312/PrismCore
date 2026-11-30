@@ -693,7 +693,7 @@ struct LiveGateTests {
         defer { teardown.run() }
         let source = try TransportStreamFixture.load()
         let probe = CallbackProbe()
-        let startup: [LiveEvent] = [.firstStartablePacket, .firstPictureDecoded, .firstPictureEnqueued]
+        let startup: [LiveEvent] = [.firstStartablePacket, .blankedFirstAccessUnit, .firstPictureDecoded, .firstPictureEnqueued]
         func isLate(_ event: LiveEvent) -> Bool { if case .audioLate = event { return true } else { return false } }
 
         // --- 1. A channel joined mid-GOP, its first audio frame torn, its sound behind the picture: the
@@ -704,12 +704,12 @@ struct LiveGateTests {
         one.pipeline.play()
         settle(one.pipeline)
         let first = startup + [.skippedPackets(video: 6, audio: 1), .clockStarted(by: .audio)]
-        #expect(one.events.events == first)
+        #expect(one.events.moments == first)
         // Once each: the stream goes on, the clock is paused and played, and nothing is said again.
         one.pipeline.pause()
         one.pipeline.play()
         drain(one, rounds: 6)
-        #expect(one.events.events == first)
+        #expect(one.events.moments == first)
 
         // --- 2. No sound by the time 20 pictures are held: the cap opens the gate, the clock runs on, the
         // sound that comes is behind it — and the host is told how many buffers were, once.
@@ -719,14 +719,14 @@ struct LiveGateTests {
         let twoAnchor = try #require(twoGate.snapshot.anchor)
         two.pipeline.play()
         settle(two.pipeline)
-        try #require(two.events.events == startup + [.clockStarted(by: .holdCap)])
+        try #require(two.events.moments == startup + [.clockStarted(by: .holdCap)])
         try #require(two.audio.enqueued.isEmpty, "no sound yet")
         let runOn = twoAnchor + CMTime(seconds: 0.1, preferredTimescale: 90_000)
         two.timeline.runOn(to: runOn)
         drain(two, rounds: 12)
         let late = two.audio.enqueued.prefix { end(of: $0) < runOn }.count
         try #require(late >= 1 && late < two.audio.enqueued.count, "some of the sound is behind the clock, and some is not")
-        #expect(two.events.events == startup + [
+        #expect(two.events.moments == startup + [
             .clockStarted(by: .holdCap), .skippedPackets(video: 0, audio: 0), .audioLate(count: late),
         ])
         // Said once: the clock runs on far past the sound, which goes on coming.
@@ -741,7 +741,7 @@ struct LiveGateTests {
         settle(three.pipeline)
         try #require(three.timeline.starts == 0)
         three.time.fire(0)
-        #expect(three.events.events == startup + [.skippedPackets(video: 0, audio: 0), .clockStarted(by: .timer)])
+        #expect(three.events.moments == startup + [.skippedPackets(video: 0, audio: 0), .clockStarted(by: .timer)])
 
         // --- 4. One track: there is nothing to wait for.
         let four = makeRig(live: tuning(), probe: probe, teardown)
@@ -749,9 +749,9 @@ struct LiveGateTests {
         settle(four.pipeline)
         four.pipeline.play()
         settle(four.pipeline)
-        #expect(four.events.events == [
-            .firstStartablePacket, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded, .firstPictureEnqueued,
-            .clockStarted(by: .noGate),
+        #expect(four.events.moments == [
+            .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
+            .firstPictureEnqueued, .clockStarted(by: .noGate),
         ])
 
         // --- 5. A tuning that does not skip the join does not report it. (Counter-proof: the same stream
@@ -763,8 +763,8 @@ struct LiveGateTests {
             rig.pipeline.play()
             settle(rig.pipeline)
         }
-        #expect(skipping.events.events == startup + [.skippedPackets(video: 0, audio: 0), .clockStarted(by: .audio)])
-        #expect(leaving.events.events == startup + [.clockStarted(by: .audio)])
+        #expect(skipping.events.moments == startup + [.skippedPackets(video: 0, audio: 0), .clockStarted(by: .audio)])
+        #expect(leaving.events.moments == startup + [.clockStarted(by: .audio)])
 
         // --- 6. A film says nothing. (Counter-proof: the same bytes, played live above, said all of it.)
         let file = try stream.write()
@@ -1218,8 +1218,8 @@ struct LiveGateTests {
         #expect(!one.rig.video.enqueued.isEmpty, "the picture is with the renderer")
         #expect(!one.gate.snapshot.isHolding)
         // The start is reported the moment the picture anchors the clock: before it is with the display layer.
-        #expect(one.rig.events.events == [
-            .firstStartablePacket, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
+        #expect(one.rig.events.moments == [
+            .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
             .clockStarted(by: .audio), .firstPictureEnqueued,
         ])
         one.rig.time.fire(0)
@@ -1244,8 +1244,8 @@ struct LiveGateTests {
         #expect(firstStart(two.rig) == twoAnchor, "the clock started at the first picture")
         #expect(two.rig.timeline.rate == 1)
         #expect(!two.rig.video.enqueued.isEmpty)
-        #expect(two.rig.events.events == [
-            .firstStartablePacket, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
+        #expect(two.rig.events.moments == [
+            .firstStartablePacket, .blankedFirstAccessUnit, .skippedPackets(video: 0, audio: 0), .firstPictureDecoded,
             .clockStarted(by: .timer), .firstPictureEnqueued,
         ])
 

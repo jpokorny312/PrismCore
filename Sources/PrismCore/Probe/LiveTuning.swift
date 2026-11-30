@@ -82,6 +82,9 @@ public struct LiveTuning: Sendable, Equatable {
     /// limit does not fire first and hide the cause. A stream whose probe found its
     /// parameter sets, and every film, never waits. Only used when
     /// `skipUndecodableBeforeFirstKeyframe` is on.
+    ///
+    /// `0` (or less) turns the rule **off**: the join takes any keyframe packet, as it did
+    /// before the rule existed - the switch a device run compares with.
     public var parameterSetWaitMilliseconds: Int
 
     /// The host's whole budget for a start, in milliseconds **from the host's own
