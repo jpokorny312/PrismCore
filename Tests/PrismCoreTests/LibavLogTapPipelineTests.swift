@@ -138,7 +138,9 @@ struct LibavLogTapPipelineTests {
                 nested.add(text)
             }
         }
+        func lost() -> Bool { rig.scope.snapshot.suppressed > 0 || rig.tap.counters.droppedFull > 0 }
         var toldBeforeStop: [String] = []
+        var lostBeforeStop = false
         LibavLogTap.withProcessCallback(routedTo: rig.tap) {
             do {
                 try rig.pipeline.load(url: file)
@@ -149,23 +151,31 @@ struct LibavLogTapPipelineTests {
                 libavLog(AV_LOG_ERROR, "second %d", from: h264.pointer, Int32(2))
                 drain(rig, rounds: 4)
                 toldBeforeStop = libavTexts(rig.events.everything)
+                lostBeforeStop = lost()
                 // Still routed: what the host's closure logs while the last words are told lands in this tap too.
                 rig.pipeline.stop()
             } catch {
                 Issue.record("load failed: \(error)")
             }
         }
-        // The real decoder says things of its own in a start's window (a re-init of its context); the two lines
-        // of this test are in the list, in the order libav was given them, and were told by the feed loop - before
-        // the stop that would have told them anyway.
-        let firstAt = try #require(toldBeforeStop.firstIndex(of: "[h264] first"), "told: \(toldBeforeStop)")
-        let secondAt = try #require(toldBeforeStop.firstIndex(of: "[h264] second 2"), "told: \(toldBeforeStop)")
-        #expect(firstAt < secondAt, "the host was told the lines out of order: \(toldBeforeStop)")
-        #expect(nested.values == ["[h264] first"], "the host's closure did not run")
+        // libav's callback is the process's: while it is routed here, lines of decoders that other suites run at this
+        // moment land in this tap too, and a pipeline tells its host only the first twelve of what it takes from the
+        // ring, so they can use up the slots of this test's own lines. A line of this test the host was not told is then
+        // owed to the cap or to a full ring (`lost()`), never to the forwarding; what WAS told is what the scope handed out.
+        let told = libavTexts(rig.events.everything), state = rig.scope.snapshot
+        #expect(told.count == state.emitted && state.emitted <= LibavPipelineScope.maxEvents, "told: \(told), scope: \(state)")
+        #expect(state.suppressed == 0 || state.emitted == LibavPipelineScope.maxEvents, "lines were cut off before the cap: \(state)")
+        // With nothing lost the two lines were told by the feed loop, in the order libav was given them, before the stop
+        // that would have told them anyway (the real decoder says things of its own in a start's window: a re-init); with
+        // something lost the feed loop still told the host something by then (a ring nobody drains is full: that is not loss).
+        let firstAt = toldBeforeStop.firstIndex(of: "[h264] first"), secondAt = toldBeforeStop.firstIndex(of: "[h264] second 2")
+        #expect((firstAt != nil && secondAt != nil) || (lostBeforeStop && !toldBeforeStop.isEmpty), "told: \(toldBeforeStop), scope: \(state)")
+        if let firstAt, let secondAt { #expect(firstAt < secondAt, "the host was told the lines out of order: \(toldBeforeStop)") }
+        #expect(nested.values == (told.contains("[h264] first") ? ["[h264] first"] : []), "the host's closure did not run")
         // The line the closure logged was kept, not lost and not deadlocked: told at the next pass or at the end.
-        #expect(libavTexts(rig.events.everything).contains("[h264] from the host's closure"))
+        #expect(told.contains("[h264] from the host's closure") || lost(), "told: \(told), scope: \(state)")
         // Levels as libav put them: the events carry libav's own numbers.
-        #expect(rig.events.everything.contains(.libavMessage(level: AV_LOG_ERROR, text: "[h264] second 2")))
+        #expect(rig.events.everything.contains(.libavMessage(level: AV_LOG_ERROR, text: "[h264] second 2")) == told.contains("[h264] second 2"))
     }
 
     @Test("The level goes back to WARNING ten seconds after a live load on the pipeline's own clock, and not before")
