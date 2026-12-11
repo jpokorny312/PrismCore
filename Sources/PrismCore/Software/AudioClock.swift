@@ -107,8 +107,26 @@ struct AudioClock: Equatable {
     }
 
     /// A packet was thrown away between two buffers because it could not be decoded
-    /// (`SoftwareAudioDecoder.decodeDiscardingUndecodable`): STUB, does nothing yet.
+    /// (`SoftwareAudioDecoder.decodeDiscardingUndecodable`): the stream has a hole here.
+    ///
+    /// The running count would carry on as if nothing was missing - the next buffer abutting the
+    /// last, 32 ms (one AC-3 frame) earlier than the source puts it, which the 100 ms of tolerance
+    /// above absorbs as quantization - and every packet thrown away would move the sound that much
+    /// towards the start while the picture stays where it is. So:
+    ///
+    /// - the **prediction is cleared**: the next buffer that has a source timestamp sits on it (the
+    ///   hole becomes the silence between the two buffers), whatever the distance;
+    /// - when the packet's length is known (`skippedSamples`, in output samples), the count moves
+    ///   on by it, so that a buffer that has **no** timestamp of its own is stamped behind the hole
+    ///   and not into it (a transport stream gives a timestamp to the first frame of each PES only).
+    ///
+    /// Nothing before the first buffer: there is no timeline yet to have a hole in.
     mutating func noteDiscontinuity(skippedSamples: Int64?) {
+        guard isAnchored else { return }
+        if let skippedSamples, skippedSamples > 0 {
+            nextSample += skippedSamples
+        }
+        expectedSourceSample = nil
     }
 
     /// Drop the anchor. Called on flush (seek, stop, track change): the next

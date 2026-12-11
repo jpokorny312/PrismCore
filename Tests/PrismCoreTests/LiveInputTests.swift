@@ -58,14 +58,14 @@ struct LiveInputTests {
 
     /// A pipeline on recording renderers whose rewinds are counted. The seek is
     /// the real one — only its outcome is written down.
-    private func makeRig(live: LiveTuning?) -> Rig {
+    private func makeRig(live: LiveTuning?, timing: SoftwarePlaybackPipeline.Timing = .real) -> Rig {
         let video = RecordingVideoSink()
         let audio = RecordingAudioSink()
         let timeline = RecordingTimeline()
         let seeks = SeekLog()
         let pipeline = SoftwarePlaybackPipeline(
             videoSink: video, audioSink: audio, timeline: timeline,
-            allowHardwareDecode: false, live: live,
+            allowHardwareDecode: false, live: live, timing: timing,
             demuxSeek: { input, target in
                 let result = avformat_seek_file(input, -1, Int64.min, target, target, AVSEEK_FLAG_BACKWARD)
                 seeks.record(result)
@@ -745,6 +745,7 @@ struct LiveInputTests {
             let file = try damagedAC3File(blocks: 10..<80, damage: damage)
             defer { try? FileManager.default.removeItem(at: file) }
             let rig = makeRig(live: LiveTuning())
+            let told = events(of: rig)
             let early = loadError { try rig.pipeline.load(url: file) }
             defer { rig.pipeline.stop() }
             if early == nil { playToTheEnd(rig) }
@@ -755,6 +756,13 @@ struct LiveInputTests {
             #expect(rig.pipeline.liveCounters.discardedAudioPackets == 64, "\(damage): 64 were thrown away, the 65th ended it")
             #expect(rig.pipeline.skippedPackets.audio == 0, "\(damage)")
             #expect(!rig.audio.enqueued.isEmpty, "\(damage): the sound before the damage reached the renderer")
+            // The host was told twice: of the first packet thrown away, and - with the count as it stood - of the one that ended the stream
+            // (all 70 went by within a fraction of a second: no other line is due).
+            let lines = told.events.compactMap { event -> (total: Int, since: Int)? in
+                if case .audioPacketDiscarded(let total, let since, _) = event { return (total, since) }
+                return nil
+            }
+            #expect(lines.map(\.total) == [1, 64], "\(damage): total and ms since the start of what was told: \(lines)")
         }
     }
 
@@ -784,6 +792,50 @@ struct LiveInputTests {
         #expect(film.pipeline.state == .failed, "a film passed over a frame its decoder refused")
         #expect(filmFailure?.code == -16_976_906, "\(String(describing: filmFailure))")
         #expect(film.pipeline.liveCounters == .zero)
+    }
+
+    @Test("The budget and the lines told to the host follow the pipeline's own clock: 70 lost packets, each eleven seconds after the one before, end nothing and are all told")
+    func theBudgetAndTheLinesFollowTheClockOfThePipeline() throws {
+        // The clock is the real one plus a jump of eleven seconds that the test adds each time the host is told of a packet thrown away
+        // (the news is delivered on the feed queue itself, before the next packet is read): the packets are lost in a row, but on the
+        // clock of the pipeline each of them comes eleven seconds after the one before.
+        final class Jumps: @unchecked Sendable {
+            private let lock = NSLock()
+            private var nanoseconds: UInt64 = 0
+            var value: UInt64 { lock.withLock { nanoseconds } }
+            func add(_ more: UInt64) { lock.withLock { nanoseconds += more } }
+        }
+        final class Told: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored: [(total: Int, since: Int)] = []
+            func add(_ total: Int, _ since: Int) { lock.withLock { stored.append((total, since)) } }
+            var all: [(total: Int, since: Int)] { lock.withLock { stored } }
+        }
+        let jumps = Jumps()
+        var timing = SoftwarePlaybackPipeline.Timing.real
+        timing.now = { DispatchTime.now().uptimeNanoseconds &+ jumps.value }
+
+        let file = try tornAC3File(blocks: 10..<80)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let rig = makeRig(live: LiveTuning(), timing: timing)
+        let told = Told()
+        rig.pipeline.onLiveEvent = { event in
+            if case .audioPacketDiscarded(let total, let since, _) = event {
+                told.add(total, since)
+                jumps.add(11_000_000_000)
+            }
+        }
+        try rig.pipeline.load(url: file)
+        defer { rig.pipeline.stop() }
+        playToTheEnd(rig)
+
+        #expect(rig.pipeline.state != .failed, "\(String(describing: rig.pipeline.failureError))")
+        #expect(rig.pipeline.liveCounters.discardedAudioPackets == 70, "none of them is too many when they are eleven seconds apart")
+        // One line for each (a line is due when the last one is ten seconds old), with the count as it stood...
+        #expect(told.all.map(\.total) == Array(1...70), "\(told.all.map(\.total))")
+        // ...and each one eleven seconds - and the few milliseconds the machine took - after the one before.
+        let gaps = zip(told.all, told.all.dropFirst()).map { $1.since - $0.since }
+        #expect(gaps.allSatisfy { $0 >= 11_000 && $0 < 12_000 }, "\(gaps)")
     }
 
     @Test("A frame damaged inside its audio blocks - found, read, and wrong - does not end a live stream")
@@ -912,6 +964,19 @@ struct LiveInputTests {
         let after = decoder.clockState
         #expect(after.nextSample == before.nextSample, "a packet that said nothing about its length leaves the count where it was")
         #expect(after != before, "...but the clock was told that a packet is missing there")
+
+        // A packet that states its length (32 ms: one AC-3 frame, in the stream's time base) is a hole of 1536 samples at 48 kHz:
+        // the count moves on by it, so that a buffer without a timestamp of its own is stamped behind the hole.
+        #expect(decoder.outputFormat.sampleRate == 48_000, "the fixture's sound is 48 kHz")
+        var long: UnsafeMutablePointer<AVPacket>? = try #require(av_packet_alloc())
+        defer { av_packet_free(&long) }
+        try #require(av_new_packet(long, 64) >= 0)
+        memset(long!.pointee.data, 0xFF, 64)
+        long!.pointee.duration = av_rescale_q(1536, AVRational(num: 1, den: 48_000), stream.pointee.time_base)
+        let beforeLong = decoder.clockState
+        let rejectionOfTheLong = try decoder.decodeDiscardingUndecodable(long, emit: { _ in emitted += 1 })
+        #expect(rejectionOfTheLong?.code == swift_AVERROR_INVALIDDATA(), "\(String(describing: rejectionOfTheLong))")
+        #expect(decoder.clockState.nextSample == beforeLong.nextSample + 1536, "the hole is 1536 samples: \(beforeLong.nextSample) -> \(decoder.clockState.nextSample)")
     }
 
     @Test("Whatever is wrong with an AC-3 frame, the audio decoder decodes it or refuses it with an error that is content - and the device log's code is one")

@@ -199,18 +199,50 @@ final class SoftwareAudioDecoder {
         return false
     }
 
-    /// Whether a libavcodec error code says "this packet cannot be decoded": STUB (only
-    /// `AVERROR_INVALIDDATA` so far).
+    /// Whether a libavcodec error code says "**this packet** cannot be decoded" - bad content - as
+    /// against a resource that ran out (`ENOMEM`), a call that was wrong (`EINVAL`), or the stream's
+    /// ends (`EAGAIN`, `EOF`):
+    ///
+    /// - `AVERROR_INVALIDDATA`: what the AC-3 decoder answers to a frame it cannot parse;
+    /// - `AVERROR_PATCHWELCOME`: what it answers to a feature it does not have, which a damaged
+    ///   header can ask for;
+    /// - the AC-3 header parser's own verdicts, which libavcodec does not always translate before
+    ///   it hands them out (`AC3_PARSE_ERROR_SYNC` ... `_CHANNEL_MAP` in FFmpeg 8.1.2's
+    ///   `ac3_parser_internal.h`: `-(n << 24) - 0x030c0a` for n = 1...7). `-16976906`, the first of
+    ///   them, is the code a live channel's fast player ended with in the log of a device run.
+    ///   `ac3_decode_frame` hands it out untranslated when the bytes behind the frame it has just
+    ///   read (the frame size of the header is shorter than the packet) do not start a frame
+    ///   either; `LiveInputTests` makes that offline with a damaged frame-size code, and
+    ///   `avcodec_send_packet` answers exactly this code.
     static func isUndecodableContent(_ code: Int32) -> Bool {
-        code == swift_AVERROR_INVALIDDATA()
+        if code == swift_AVERROR_INVALIDDATA() || code == swift_AVERROR_PATCHWELCOME() { return true }
+        let magnitude = -Int64(code)
+        return magnitude > 0 && magnitude & 0xFF_FFFF == 0x03_0C0A && (1...7).contains(magnitude >> 24)
     }
 
-    /// STUB: decodes like `decode(_:emit:)` and never discards.
+    /// Like `decode(_:emit:)`, but a packet libavcodec cannot decode (`isUndecodableContent`) does
+    /// not throw: its error is **returned**, and the packet is a hole in the sound, which the clock is
+    /// told about (`AudioClock.noteDiscontinuity`) so that the sound after it keeps the place the
+    /// stream gave it. `nil` when the packet decoded. Every other error still throws.
+    ///
+    /// For a live stream whose audio has already started, and only through the pipeline's budget
+    /// (`AudioDropLedger`): the caller decides whether to throw the returned error after all.
     func decodeDiscardingUndecodable(
         _ packet: UnsafeMutablePointer<AVPacket>?, emit: Emit
     ) throws -> FFmpegError? {
-        try decode(packet, emit: emit)
-        return nil
+        do {
+            try decode(packet, emit: emit)
+            return nil
+        } catch let error as FFmpegError where Self.isUndecodableContent(error.code) {
+            var skipped: Int64?
+            if let packet, packet.pointee.duration > 0 {
+                skipped = av_rescale_q(
+                    packet.pointee.duration, sourceTimeBase, AVRational(num: 1, den: outputFormat.sampleRate)
+                )
+            }
+            clock.noteDiscontinuity(skippedSamples: skipped)
+            return error
+        }
     }
 
     /// Seek/stop: drop decoder state *and* the clock anchor, so the next buffer

@@ -499,6 +499,20 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// (set in `makeDecoders`, feed-queue confined); a film never has either.
     private var joiningVideo = false
     private var joiningAudio = false
+    /// The audio decoder has produced a buffer: **from here** a packet it cannot decode is
+    /// thrown away within a budget instead of ending the stream (`decodeAudioAfterTheJoin`; live
+    /// only). Not the same as `!joiningAudio`: a join that gave up (64 packets) is no stream
+    /// whose audio has started, and its next rejected packet is the error. Set by the first
+    /// buffer (`acceptAudio`), never cleared (a track switch is not a join). Feed-queue confined.
+    private var audioHasStarted = false
+    /// What the budget of those packets has seen (`AudioDropLedger`). Feed-queue confined.
+    private var audioDropLedger = AudioDropLedger()
+    /// The rejection that spent the budget: the stream ended with it. Both renderers ask for
+    /// samples on the feed queue, so a second pass of the feed loop can already be queued when
+    /// `fail` runs; it meets the next audio packet and ends the same way - with this error, without
+    /// telling the host a second time and without decoding more. (A pipeline is loaded once: this is
+    /// never cleared.) Feed-queue confined.
+    private var audioDropEndedWith: FFmpegError?
     /// The video join must start on a keyframe packet that **carries the parameter
     /// sets**: the stream is H.264 or HEVC, its probe left no extradata (the analysis
     /// ended before the first parameter sets came), and the tuning's wait is on
@@ -2517,7 +2531,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             if live != nil, try deferVideoPacketIfNeeded(packet) { return }
             try decodeVideoPacket(packet)
         case audioStreamIndex:
-            if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {
+            if live != nil, audioHasStarted, !joiningAudio {
+                try decodeAudioAfterTheJoin(packet)
+            } else if try audioDecoder?.decode(packet, emit: acceptAudio, tolerateUndecodable: joiningAudio) == true {
                 // Dropped while joining. Past the cap this is not a join any more.
                 let dropped = stateLock.withLock { () -> Int in
                     storedDroppedAudioPackets += 1
@@ -2532,6 +2548,39 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             }
         default:
             break   // a stream we didn't select (second audio track, subtitles)
+        }
+    }
+
+    /// Live only, once the audio decoder has produced its first buffer: a packet it cannot decode
+    /// (damaged on the way; for AC-3 the code of a device log, -16976906) is **thrown away** and the stream
+    /// plays on - the sound has a hole of that packet's length, its place in the timeline is kept
+    /// (`SoftwareAudioDecoder.decodeDiscardingUndecodable`), the picture is untouched - instead of
+    /// ending the whole session, picture included, as an error after the join always did.
+    ///
+    /// Bounded (`AudioDropLedger`): at most 64 packets within ten seconds. The one after that is not
+    /// thrown away: the stream ends with **the error the decoder gave**, exactly as it did before, so
+    /// that a stream that keeps losing packets is told as the broken stream it is. Counted
+    /// (`LiveCounters.discardedAudioPackets`) and told (`LiveEvent.audioPacketDiscarded`: the
+    /// first, then at most one line in ten seconds, and once more with the one that ends the stream).
+    /// Nothing about the packet's content leaves here.
+    private func decodeAudioAfterTheJoin(_ packet: UnsafeMutablePointer<AVPacket>) throws {
+        if let ended = audioDropEndedWith { throw ended }
+        guard let rejection = try audioDecoder?.decodeDiscardingUndecodable(packet, emit: acceptAudio) else { return }
+        let now = timing.now()
+        let sinceStart = now >= loadStartReference ? Int((now - loadStartReference) / 1_000_000) : 0
+        let markedCorrupt = (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0
+        switch audioDropLedger.record(at: now) {
+        case .discard(let say):
+            counterGauge?.audioPacketDiscarded()
+            if say {
+                emit(.audioPacketDiscarded(
+                    total: audioDropLedger.total, sinceStartMilliseconds: sinceStart, markedCorrupt: markedCorrupt))
+            }
+        case .giveUp:
+            audioDropEndedWith = rejection
+            emit(.audioPacketDiscarded(
+                total: audioDropLedger.total, sinceStartMilliseconds: sinceStart, markedCorrupt: markedCorrupt))
+            throw rejection
         }
     }
 
@@ -2575,9 +2624,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     }
 
     private func acceptAudio(_ sampleBuffer: CMSampleBuffer) throws {
-        // The audio decoder has locked on: what it rejects from here on is an
-        // error, not a join (`joiningAudio`).
+        // The audio decoder has locked on: what it rejects from here on is not a join
+        // (`joiningAudio`) but - live - a packet to throw away within a budget, or - a film -
+        // an error (`audioHasStarted`).
         joiningAudio = false
+        audioHasStarted = true
         if live != nil { reportJoinIfOver() }
         // The switch's rewind lands on a keyframe before the clock's present;
         // the new track's audio from that gap must not reach the renderer

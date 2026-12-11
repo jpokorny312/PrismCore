@@ -25,6 +25,9 @@ import Foundation
 ///   one before it (earlier or later): a discontinuity in the stream.
 /// - **`corruptVideoPackets` / `corruptAudioPackets`**: packets the demuxer flagged
 ///   corrupt, per stream.
+/// - **`discardedAudioPackets`**: packets the audio decoder could not decode **after the
+///   join** and the pipeline threw away (`LiveEvent.audioPacketDiscarded`), a total; the
+///   join's own drops are `SoftwarePlaybackPipeline.skippedPackets`' and not counted here.
 /// - **`heldByVideoCap` / `deferredLimitHit`**: *episodes*, not passes. An episode
 ///   begins with the first feed-loop pass that stops because the decoded pictures
 ///   are at their cap while the sound wants more (`heldByVideoCap`); when the

@@ -58,7 +58,12 @@ public struct LiveTuning: Sendable, Equatable {
     /// join cut) is dropped instead of ending the load — until the audio
     /// decoder has produced its first buffer, and at most for a bounded
     /// number of packets. **After** that an error is an error, as for a
-    /// film: this is never a standing "ignore bad data".
+    /// film: this is never a standing "ignore bad data". One exception, for the sound
+    /// and only for a stream whose audio has started: a packet the audio decoder cannot
+    /// decode is thrown away and the stream plays on (`LiveEvent.audioPacketDiscarded`,
+    /// `LiveCounters.discardedAudioPackets`), at most 64 within ten seconds; the packet
+    /// after that ends the stream with the decoder's own error, as ever. The picture has
+    /// no such exception: a picture the decoder rejects after the first keyframe is an error.
     ///
     /// Why: a channel is entered mid-GOP, and the first video packets
     /// reference pictures nobody has seen. In the probe they reached the

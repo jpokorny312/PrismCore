@@ -1708,10 +1708,13 @@ struct LiveGateTests {
         #expect(joined.pipeline.state != .failed, "\(String(describing: joined.pipeline.failureError))")
         #expect(joined.events.events.filter(isJoin) == [.skippedPackets(video: 0, audio: 1)])
 
-        // --- Counter-proof: an error long after the sound has started is an error, not a join that gave up:
-        // the join was reported once, when the sound began, and the failure adds nothing.
+        // --- Counter-proof: a torn block long after the sound has started is not a join that gave up either:
+        // the join was reported once, when the sound began, and nothing that follows adds to it. (Until 1.7.9
+        // this ended the stream; now a live stream throws the block away and counts it apart - the bound of
+        // that, a film and the join itself are in `LiveInputTests`.)
         let late = try play(torn: 10..<11)
-        #expect(late.pipeline.state == .failed, "a torn block after the sound had started was passed over")
+        #expect(late.pipeline.state != .failed, "\(String(describing: late.pipeline.failureError))")
+        #expect(late.pipeline.liveCounters.discardedAudioPackets == 1, "the block after the sound had started is counted as thrown away")
         #expect(late.events.events.filter(isJoin) == [.skippedPackets(video: 0, audio: 0)])
     }
 

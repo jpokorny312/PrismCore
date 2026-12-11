@@ -769,6 +769,33 @@ source-compatible.)
 
 ### Fixed
 
+- **One audio packet the decoder cannot decode no longer ends a live session.**
+  After the join, an error out of the audio decoder was an error: the pipeline ended with `.failed` and
+  the host lost the picture with the sound. A device log of a live channel shows what that looked like
+  (libavcodec's `[ac3]` errors - `exponent 28 is out-of-range`, `bandwidth code = 61 > 60`, `error decoding the
+  audio block` - and, within half a second, the failure with the code `-16976906`). That code is
+  libavcodec's own AC-3 header-parser verdict `AC3_PARSE_ERROR_SYNC` (`-0x1030c0a`), which FFmpeg 8.1.2's
+  `ac3_decode_frame` hands out untranslated from `avcodec_send_packet` when the bytes behind the frame
+  it has read do not start a frame: a test makes it offline with a frame whose frame-size code is damaged
+  (`LiveInputTests`). (Damage inside the audio blocks alone is concealed by libavcodec and gives no
+  error.) A **live** pipeline whose audio has started now throws the packet away and plays on: the sound
+  has a hole of that packet's length, and the sound after it **keeps its place**
+  (`AudioClock.noteDiscontinuity`: the next buffer sits on its own timestamp instead of sliding 32 ms
+  towards the start for each packet lost; one with no timestamp of its own is stamped behind the hole).
+  Bounded: at most **64 packets within ten seconds** (a sliding window); the packet after that ends the
+  stream with the decoder's own error, exactly as before. Counted (`LiveCounters.discardedAudioPackets`)
+  and told (`LiveEvent.audioPacketDiscarded(total:sinceStartMilliseconds:markedCorrupt:)`: the first, then
+  at most one line in ten seconds, and once more with the packet that ends the stream); never with the
+  packet's content.
+
+  Unchanged: the join (a packet rejected before the audio decoder's first buffer is dropped and counted in
+  `skippedPackets`, up to 64, as before - and only for `AVERROR_INVALIDDATA`; a join that gives up is not a
+  stream whose audio has started), a film (every error is an error), and the picture (a picture the decoder
+  rejects after the first keyframe is an error). Which libavcodec errors count as "this packet cannot be
+  decoded": `AVERROR_INVALIDDATA`, `AVERROR_PATCHWELCOME` and the AC-3 header parser's own verdicts
+  (`-(n << 24) - 0x030c0a`, n = 1...7); never an exhausted resource (`ENOMEM`) or a call that was wrong
+  (`EINVAL`).
+
 - **A picture whose pixels are not square carries the shape of its pixel.**
   `SoftwareVideoDecoder` made each `CMSampleBuffer` from a bare `CVPixelBuffer`
   and said nothing about the pixel aspect ratio, so PAL's 720x576 - 16:9 with

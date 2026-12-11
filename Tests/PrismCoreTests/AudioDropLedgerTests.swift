@@ -172,13 +172,13 @@ struct AudioDropLedgerTests {
         let undecodable = SoftwareAudioDecoder.isUndecodableContent
         #expect(undecodable(swift_AVERROR_INVALIDDATA()))
         #expect(undecodable(swift_AVERROR_PATCHWELCOME()))
-        // libavcodec's AC-3 header parser (`AAC_AC3_PARSE_ERROR_*`) answers -0x1030c0a ... -0x7030c0a. -16976906 is the
+        // libavcodec's AC-3 header parser (`AC3_PARSE_ERROR_*`) answers -0x1030c0a ... -0x7030c0a. -16976906 is the
         // first of them, the code the log of a live channel ended its fast player with (the fix's reason).
         #expect(undecodable(-16_976_906))
         #expect(-16_976_906 == -0x1030c0a)
         for tag in 1...7 {
             let code = -(Int32(tag) << 24) - 0x030c0a
-            #expect(undecodable(code), "AAC_AC3_PARSE_ERROR #\(tag): \(code)")
+            #expect(undecodable(code), "AC3_PARSE_ERROR #\(tag): \(code)")
         }
         // Next to the family, not in it.
         #expect(!undecodable(-0x030c0a))

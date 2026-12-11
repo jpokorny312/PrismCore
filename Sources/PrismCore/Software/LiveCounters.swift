@@ -74,8 +74,8 @@ public struct LiveCounters: Sendable, Equatable {
     public var deferredPeakMilliseconds: Int
 
     /// Audio packets the decoder could not decode **after the join** and the pipeline threw
-    /// away instead of ending the stream (a block damaged on the way: `[ac3] exponent
-    /// out-of-range`). A total since the start. Not the packets the join drops while the
+    /// away instead of ending the stream (a packet damaged on the way). A total since the
+    /// start. Not the packets the join drops while the
     /// decoder is still finding its feet (`SoftwarePlaybackPipeline.skippedPackets`): those
     /// are not counted here. At most 64 within ten seconds; the packet after them ends the
     /// stream with the decoder's own error, and this counter stays at 64.

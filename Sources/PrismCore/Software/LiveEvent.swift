@@ -211,7 +211,23 @@ public enum LiveEvent: Sendable, Equatable {
     /// what it always was.
     case routedByParameterSets(interlacedCoding: Bool, hardwareOff: Bool, width: Int?, height: Int?)
 
-    /// After the join, the audio decoder could not decode a packet and the pipeline threw it
-    /// away instead of ending the stream: STUB DOC (written with the behaviour).
+    /// After the join, the audio decoder could not decode a packet - damaged on its way (for
+    /// AC-3, the code -16976906 of a device log) - and the pipeline **threw it away** and played on,
+    /// instead of ending the stream with the decoder's error, as it did for every stream until now
+    /// and still does for a film. `total` is how many packets were thrown away since the start (the
+    /// number of `LiveCounters.discardedAudioPackets`), `sinceStartMilliseconds` how long after the
+    /// start of the load (the host's own, when it gave one) this one came, and `markedCorrupt`
+    /// whether libavformat flagged **this packet** `AV_PKT_FLAG_CORRUPT`: a transmission error it
+    /// saw itself. `false` says the demuxer saw nothing wrong and what is wrong lies in the bytes
+    /// the server sent. Nothing of the packet's content is in it.
+    ///
+    /// Told for the first packet thrown away, then **at most once in ten seconds** (with the count
+    /// so far), so that a channel with a bad stretch does not fill the host's log; and told once more,
+    /// whatever came before, with the packet that **ends** the stream when more than 64 were lost
+    /// within ten seconds - that packet is not thrown away (`total` stays at what it was) and the
+    /// failure that follows is the decoder's own error.
+    ///
+    /// Live only, and only once the audio decoder has produced its first buffer: a packet it rejects
+    /// before that is the join's (`skippedPackets`, which counts it), and a film is told nothing.
     case audioPacketDiscarded(total: Int, sinceStartMilliseconds: Int, markedCorrupt: Bool)
 }
