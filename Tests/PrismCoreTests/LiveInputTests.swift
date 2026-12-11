@@ -766,6 +766,44 @@ struct LiveInputTests {
         }
     }
 
+    @Test("The 65th lost packet ends the stream even when no packet follows it, and 64 lost packets at the very end of the stream do not")
+    func theBudgetEdgeHoldsAtTheVeryEndOfTheStream() throws {
+        // The packet that goes over the budget is the one that ends the stream - not the packet after it. In the long run of 70 above a late end
+        // would go unseen (the next block would end it); here the 65th lost packet is the LAST block of the file, so nothing follows it and
+        // nothing can end the stream later: either the 65th ends it, or the stream ends in peace. (The mutant that stores the verdict and
+        // throws it only at the next packet is what this is for.)
+        for (damage, code) in [(FrameDamage.tornSyncWord, swift_AVERROR_INVALIDDATA()), (.shortenedFrameSize, Int32(-16_976_906))] {
+            let sixtyFive = try damagedAC3File(blocks: 560..<625, damage: damage)
+            let sixtyFour = try damagedAC3File(blocks: 561..<625, damage: damage)
+            defer { for url in [sixtyFive, sixtyFour] { try? FileManager.default.removeItem(at: url) } }
+
+            let over = makeRig(live: LiveTuning())
+            let told = events(of: over)
+            let overEarly = loadError { try over.pipeline.load(url: sixtyFive) }
+            defer { over.pipeline.stop() }
+            if overEarly == nil { playToTheEnd(over) }
+            let failure = overEarly ?? (over.pipeline.failureError as? FFmpegError)
+            #expect(over.pipeline.state == .failed, "\(damage): 65 packets lost in a row, the 65th the last of the stream: it did not end the stream")
+            #expect(failure?.code == code, "\(damage): \(String(describing: failure))")
+            #expect(over.pipeline.liveCounters.discardedAudioPackets == 64, "\(damage): the 65th is not thrown away, it ends the stream")
+            // The packet that ends the stream is told, with the count as it stood: the first one and that one.
+            let lines = told.events.compactMap { event -> Int? in
+                if case .audioPacketDiscarded(let total, _, _) = event { return total }
+                return nil
+            }
+            #expect(lines == [1, 64], "\(damage): what was told: \(lines)")
+
+            let within = makeRig(live: LiveTuning())
+            let withinEarly = loadError { try within.pipeline.load(url: sixtyFour) }
+            defer { within.pipeline.stop() }
+            #expect(withinEarly == nil, "\(damage): \(String(describing: withinEarly))")
+            if withinEarly == nil { playToTheEnd(within) }
+            #expect(within.pipeline.state != .failed, "\(damage): 64 lost packets at the end are within the budget: \(String(describing: within.pipeline.failureError))")
+            #expect(within.timeline.pendingBoundary != nil, "\(damage): the end of the stream was reached")
+            #expect(within.pipeline.liveCounters.discardedAudioPackets == 64, "\(damage)")
+        }
+    }
+
     @Test("The AC-3 parser's verdict is thrown away only after the join of a live stream: at the join and in a film it ends the load as before")
     func theParsersVerdictIsToleratedOnlyAfterTheJoinOfALiveStream() throws {
         let atTheJoin = try damagedAC3File(blocks: 0..<1, damage: .shortenedFrameSize)
