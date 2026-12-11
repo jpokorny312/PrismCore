@@ -108,6 +108,12 @@ struct LiveCounterBook {
         }
     }
 
+    /// The pipeline threw away an audio packet it could not decode, after the join
+    /// (`LiveCounters.discardedAudioPackets`).
+    mutating func audioPacketDiscarded() {
+        counted.discardedAudioPackets += 1
+    }
+
     /// What the feed loop's pass that has just ended did about the reader: whether it
     /// stopped for the video cap while the sound wanted more, and whether the
     /// set-aside pictures were full too. Called at every change of either answer (and
@@ -197,6 +203,10 @@ final class LiveCounterGauge: @unchecked Sendable {
 
     func corruptPacket(video: Bool) {
         locked { book.corruptPacket(video: video) }
+    }
+
+    func audioPacketDiscarded() {
+        locked { book.audioPacketDiscarded() }
     }
 
     func readerHeld(byVideoCap: Bool, byDeferredLimit: Bool) {

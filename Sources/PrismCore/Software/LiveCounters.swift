@@ -73,6 +73,14 @@ public struct LiveCounters: Sendable, Equatable {
     /// the read like `deferredPeakKiB`. A **window value**.
     public var deferredPeakMilliseconds: Int
 
+    /// Audio packets the decoder could not decode **after the join** and the pipeline threw
+    /// away instead of ending the stream (a block damaged on the way: `[ac3] exponent
+    /// out-of-range`). A total since the start. Not the packets the join drops while the
+    /// decoder is still finding its feet (`SoftwarePlaybackPipeline.skippedPackets`): those
+    /// are not counted here. At most 64 within ten seconds; the packet after them ends the
+    /// stream with the decoder's own error, and this counter stays at 64.
+    public var discardedAudioPackets: Int
+
     public init(
         audioAheadMinMilliseconds: Int = 0,
         audioGaps: Int = 0,
@@ -86,7 +94,8 @@ public struct LiveCounters: Sendable, Equatable {
         deferredLimitHitMilliseconds: Int = 0,
         deferredPackets: Int = 0,
         deferredPeakKiB: Int = 0,
-        deferredPeakMilliseconds: Int = 0
+        deferredPeakMilliseconds: Int = 0,
+        discardedAudioPackets: Int = 0
     ) {
         self.audioAheadMinMilliseconds = audioAheadMinMilliseconds
         self.audioGaps = audioGaps
@@ -101,6 +110,7 @@ public struct LiveCounters: Sendable, Equatable {
         self.deferredPackets = deferredPackets
         self.deferredPeakKiB = deferredPeakKiB
         self.deferredPeakMilliseconds = deferredPeakMilliseconds
+        self.discardedAudioPackets = discardedAudioPackets
     }
 
     /// Nothing counted: what a film reads, and what a live pipeline reads before it

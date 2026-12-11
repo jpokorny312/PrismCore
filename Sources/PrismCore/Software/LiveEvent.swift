@@ -210,4 +210,8 @@ public enum LiveEvent: Sendable, Equatable {
     /// decoded). **Not said** when no SPS could be read or understood: the route is then
     /// what it always was.
     case routedByParameterSets(interlacedCoding: Bool, hardwareOff: Bool, width: Int?, height: Int?)
+
+    /// After the join, the audio decoder could not decode a packet and the pipeline threw it
+    /// away instead of ending the stream: STUB DOC (written with the behaviour).
+    case audioPacketDiscarded(total: Int, sinceStartMilliseconds: Int, markedCorrupt: Bool)
 }

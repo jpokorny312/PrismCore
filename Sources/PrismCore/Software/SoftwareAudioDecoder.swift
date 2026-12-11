@@ -199,6 +199,20 @@ final class SoftwareAudioDecoder {
         return false
     }
 
+    /// Whether a libavcodec error code says "this packet cannot be decoded": STUB (only
+    /// `AVERROR_INVALIDDATA` so far).
+    static func isUndecodableContent(_ code: Int32) -> Bool {
+        code == swift_AVERROR_INVALIDDATA()
+    }
+
+    /// STUB: decodes like `decode(_:emit:)` and never discards.
+    func decodeDiscardingUndecodable(
+        _ packet: UnsafeMutablePointer<AVPacket>?, emit: Emit
+    ) throws -> FFmpegError? {
+        try decode(packet, emit: emit)
+        return nil
+    }
+
     /// Seek/stop: drop decoder state *and* the clock anchor, so the next buffer
     /// re-anchors on the new timeline instead of continuing the old count.
     func flushBuffers() {

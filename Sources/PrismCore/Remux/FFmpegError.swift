@@ -89,6 +89,13 @@ func swift_AVERROR_INVALIDDATA() -> Int32 {
     ffErrorTag(UInt8(ascii: "I"), UInt8(ascii: "N"), UInt8(ascii: "D"), UInt8(ascii: "A"))
 }
 
+/// `AVERROR_PATCHWELCOME` - `FFERRTAG('P','A','W','E')` negated: what a decoder
+/// answers to a stream that asks for something it does not implement - and what a
+/// damaged header can look like to it.
+func swift_AVERROR_PATCHWELCOME() -> Int32 {
+    ffErrorTag(UInt8(ascii: "P"), UInt8(ascii: "A"), UInt8(ascii: "W"), UInt8(ascii: "E"))
+}
+
 /// The `AVERROR_HTTP_*` family. These are the only libavformat codes that
 /// report an origin's *status* rather than a symptom, which is what makes them
 /// worth reconstructing: without them an expired token and a truncated file

@@ -537,9 +537,38 @@ struct LiveInputTests {
     /// decoder when the join landed in the middle of a frame. Matroska because
     /// it hands the decoder every block as it is; a transport stream's AC-3
     /// is re-framed by libavformat's parser, which drops what it cannot sync on.
-    private func tornAC3File(blocks: Range<Int>) throws -> URL {
+    /// How a frame of the fixture is damaged.
+    private enum FrameDamage: CaseIterable, CustomStringConvertible {
+        /// The AC-3 sync word is overwritten: a frame cut in the middle, what a join lands on. libavcodec finds no
+        /// frame in the packet and answers `AVERROR_INVALIDDATA` ("frame sync error").
+        case tornSyncWord
+        /// The frame-size code in the header names a frame far shorter than the packet (192 bytes where the fixture's
+        /// packets hold 896): what a bit error in that field makes. libavcodec decodes the "short" frame, finds 704
+        /// trailing bytes, takes them for a dependent frame, and fails on their header with the AC-3 parser's own
+        /// verdict, **-0x1030c0a = -16976906 - the code of the device log (A2)**: FFmpeg 8.1.2's `ac3_decode_frame`
+        /// returns that parser error untranslated.
+        case shortenedFrameSize
+        /// Bytes 24 to 47 of the frame - past the sync word, the CRC, the stream information and the first block's
+        /// header - are inverted: the frame is found, its header is read, and the audio blocks are what is wrong.
+        /// libavcodec conceals that (a log line, "error decoding the audio block", and a frame of repeated sound), so
+        /// nothing needs to be thrown away for it; the test that uses it says so.
+        case bodyBytesInverted
+
+        var description: String {
+            switch self {
+            case .tornSyncWord: return "torn sync word"
+            case .shortenedFrameSize: return "shortened frame size"
+            case .bodyBytesInverted: return "inverted bytes in the body"
+            }
+        }
+    }
+
+    /// The fixture's AC-3 frames, with the frames of `blocks` damaged as `damage` says. The audio is track 2 of a
+    /// Matroska file: a SimpleBlock is `A3 <size> 82 <timecode:2> <flags:1>` and then the frame, whose first two
+    /// bytes are the AC-3 sync word `0B 77`; Matroska because it hands the decoder every block as it is (a transport
+    /// stream's AC-3 is re-framed by libavformat's parser, which drops what it cannot sync on).
+    private func damagedAC3File<Blocks: Sequence>(blocks: Blocks, damage: FrameDamage) throws -> URL where Blocks.Element == Int {
         var bytes = [UInt8](try Data(contentsOf: fixture("h264_ac3_51_20s.mkv")))
-        // SimpleBlock of track 2: 82, a 16-bit timecode, the flags (keyframe), then the AC-3 frame.
         var blockStarts: [Int] = []
         for index in 4..<(bytes.count - 1)
         where bytes[index] == 0x0B && bytes[index + 1] == 0x77 && bytes[index - 1] == 0x80 && bytes[index - 4] == 0x82 {
@@ -547,13 +576,46 @@ struct LiveInputTests {
         }
         try #require(blockStarts.count == 625, "the fixture has 625 AC-3 blocks (20 s of 32 ms frames)")
         for block in blocks {
-            bytes[blockStarts[block]] = 0xFF
-            bytes[blockStarts[block] + 1] = 0xFF
+            let frame = blockStarts[block]
+            switch damage {
+            case .tornSyncWord:
+                bytes[frame] = 0xFF
+                bytes[frame + 1] = 0xFF
+            case .shortenedFrameSize:
+                // Byte 4 of the frame: the sample-rate code in the top two bits, the frame-size code in the low six.
+                // The fixture's is 22 (224 kbit/s, 896 bytes at 48 kHz); 4 is 48 kbit/s, 192 bytes.
+                bytes[frame + 4] = (bytes[frame + 4] & 0xC0) | 0x04
+            case .bodyBytesInverted:
+                for offset in 24..<48 { bytes[frame + offset] ^= 0xFF }
+            }
         }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("prismcore-live-\(UUID().uuidString).mkv")
         try Data(bytes).write(to: url)
         return url
+    }
+
+    /// The same file with the sync word of some AC-3 frames overwritten with `FF FF`, which is what a block looks like
+    /// to the decoder when the join landed in the middle of a frame.
+    private func tornAC3File<Blocks: Sequence>(blocks: Blocks) throws -> URL where Blocks.Element == Int {
+        try damagedAC3File(blocks: blocks, damage: .tornSyncWord)
+    }
+
+    /// The audio buffers the renderer was given, in order: where each one starts and ends, in seconds.
+    private func audioBuffers(of rig: Rig) -> [(start: Double, end: Double)] {
+        rig.audio.enqueued.map { buffer in
+            let start = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(buffer))
+            let rate = CMSampleBufferGetFormatDescription(buffer)
+                .flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate } ?? 48_000
+            return (start, start + Double(CMSampleBufferGetNumSamples(buffer)) / rate)
+        }
+    }
+
+    /// What the host was told, in order (libav's own lines left out).
+    private func events(of rig: Rig) -> EventLog {
+        let log = EventLog()
+        rig.pipeline.onLiveEvent = { log.record($0) }
+        return log
     }
 
     @Test("Audio the decoder rejects at the join is dropped only for a live source")
@@ -567,6 +629,7 @@ struct LiveInputTests {
         playToTheEnd(live)
         #expect(live.pipeline.state != .failed, "\(String(describing: live.pipeline.failureError))")
         #expect(live.pipeline.skippedPackets.audio == 1)
+        #expect(live.pipeline.liveCounters.discardedAudioPackets == 0, "the join's drop is the join's, not the counter of the packets thrown away after it")
         #expect(live.pipeline.skippedPackets.video == 0, "this source starts on a keyframe")
         #expect(!live.audio.enqueued.isEmpty, "the audio after the torn frame must play")
         #expect(live.timeline.pendingBoundary != nil, "the stream did not play to its end")
@@ -580,23 +643,162 @@ struct LiveInputTests {
         #expect(film.pipeline.skippedPackets.audio == 0)
     }
 
-    @Test("After the audio has started, an invalid frame is an error, live or film")
-    func afterTheAudioHasStartedAnInvalidFrameIsAnErrorLikeForAFilm() throws {
+    @Test("After the audio has started, an invalid frame is an error for a film")
+    func afterTheAudioHasStartedAnInvalidFrameIsAnErrorForAFilm() throws {
         // The tenth block of 625: long after the decoder produced its first buffer.
+        // (A *live* source throws it away and plays on - `aTornAudioFrameAfterTheJoinIsThrownAwayForALiveSource`.)
         let torn = try tornAC3File(blocks: 10..<11)
         defer { try? FileManager.default.removeItem(at: torn) }
 
-        for tuning in [LiveTuning?.some(LiveTuning()), nil] {
-            let rig = makeRig(live: tuning)
-            let early = loadError { try rig.pipeline.load(url: torn) }
+        let rig = makeRig(live: nil)
+        let early = loadError { try rig.pipeline.load(url: torn) }
+        defer { rig.pipeline.stop() }
+        if early == nil { playToTheEnd(rig) }
+        let failure = early ?? (rig.pipeline.failureError as? FFmpegError)
+        #expect(rig.pipeline.state == .failed, "a torn frame after the audio had started was passed over")
+        #expect(failure?.code == swift_AVERROR_INVALIDDATA(), "\(String(describing: failure))")
+        #expect(failure?.operation.contains("audio") == true)
+        #expect(rig.pipeline.skippedPackets.audio == 0, "nothing is dropped once the audio has started")
+        #expect(rig.pipeline.liveCounters == .zero, "a film counts nothing")
+    }
+
+    // MARK: - After the join: a packet the audio decoder cannot decode is thrown away, within a budget
+
+    @Test("A frame the audio decoder rejects after the audio has started is thrown away, counted and told, and a live stream plays on")
+    func aTornAudioFrameAfterTheJoinIsThrownAwayForALiveSource() throws {
+        // INVALIDDATA (no frame in the packet) and the AC-3 parser's own verdict (the device log's code): the same treatment.
+        for damage in [FrameDamage.tornSyncWord, .shortenedFrameSize] {
+            let file = try damagedAC3File(blocks: 10..<11, damage: damage)
+            defer { try? FileManager.default.removeItem(at: file) }
+
+            let rig = makeRig(live: LiveTuning())
+            let told = events(of: rig)
+            try rig.pipeline.load(url: file)
+            defer { rig.pipeline.stop() }
+            playToTheEnd(rig)
+
+            #expect(rig.pipeline.state != .failed, "\(damage): \(String(describing: rig.pipeline.failureError))")
+            #expect(rig.timeline.pendingBoundary != nil, "\(damage): the stream did not play to its end")
+            #expect(rig.pipeline.liveCounters.discardedAudioPackets == 1, "\(damage)")
+            #expect(rig.pipeline.skippedPackets.audio == 0, "\(damage): the join dropped nothing: this is not its counter")
+            let lines = told.events.compactMap { event -> (total: Int, corrupt: Bool)? in
+                if case .audioPacketDiscarded(let total, _, let corrupt) = event { return (total, corrupt) }
+                return nil
+            }
+            #expect(lines.count == 1, "\(damage): the first discard is told, once: \(told.events)")
+            #expect(lines.first?.total == 1, "\(damage)")
+            #expect(lines.first?.corrupt == false, "\(damage): the demuxer did not flag this packet: the file's bytes are what is wrong")
+        }
+    }
+
+    @Test("The sound after a thrown-away frame stays where the stream put it: the hole is silence, the sound does not slide towards the picture")
+    func theAudioTimelineKeepsItsPlaceAcrossAThrownAwayFrame() throws {
+        let intact = makeRig(live: LiveTuning())
+        try intact.pipeline.load(url: fixture("h264_ac3_51_20s.mkv"))
+        defer { intact.pipeline.stop() }
+        playToTheEnd(intact)
+        let reference = audioBuffers(of: intact)
+        try #require(reference.count > 600, "the untouched stream's sound: \(reference.count) buffers")
+
+        for damage in [FrameDamage.tornSyncWord, .shortenedFrameSize] {
+            let file = try damagedAC3File(blocks: 10..<11, damage: damage)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let rig = makeRig(live: LiveTuning())
+            try rig.pipeline.load(url: file)
+            defer { rig.pipeline.stop() }
+            playToTheEnd(rig)
+            let buffers = audioBuffers(of: rig)
+
+            #expect(rig.pipeline.liveCounters.discardedAudioPackets == 1, "\(damage)")
+            #expect(buffers.count == reference.count - 1, "\(damage): one frame of 625 is missing: \(buffers.count) of \(reference.count)")
+            guard buffers.count == reference.count - 1 else { continue }
+            // Everywhere the buffers abut, as they did, except at the one hole - and that is one frame (1536 samples = 32 ms) long.
+            let joints = zip(buffers, buffers.dropFirst()).map { $1.start - $0.end }
+            let holes = joints.filter { abs($0) > 0.0005 }
+            #expect(holes.count == 1, "\(damage): the joints that are not seamless: \(holes)")
+            #expect(abs((holes.first ?? 0) - 0.032) < 0.0005, "\(damage): the hole: \(String(describing: holes.first)) s")
+            // The sound starts where it did and ends where it did: what comes after the hole was not moved by it.
+            #expect(abs(buffers[0].start - reference[0].start) < 0.0005, "\(damage)")
+            #expect(abs(buffers[buffers.count - 1].end - reference[reference.count - 1].end) < 0.0005,
+                    "\(damage): the end of the sound moved by \(buffers[buffers.count - 1].end - reference[reference.count - 1].end) s")
+        }
+    }
+
+    @Test("A join that dropped a frame and, later, a frame thrown away after it keep their own counters")
+    func theJoinsDropAndTheLaterDiscardAreCountedApart() throws {
+        let torn = try tornAC3File(blocks: [0, 10])
+        defer { try? FileManager.default.removeItem(at: torn) }
+        let rig = makeRig(live: LiveTuning())
+        try rig.pipeline.load(url: torn)
+        defer { rig.pipeline.stop() }
+        playToTheEnd(rig)
+        #expect(rig.pipeline.state != .failed, "\(String(describing: rig.pipeline.failureError))")
+        #expect(rig.pipeline.skippedPackets.audio == 1, "the join's")
+        #expect(rig.pipeline.liveCounters.discardedAudioPackets == 1, "the one after it")
+    }
+
+    @Test("A stream that loses more than 64 audio packets within ten seconds ends with the decoder's own error, as it did before")
+    func tooManyTornAudioFramesWithinTenSecondsEndTheStreamLikeBefore() throws {
+        // 70 in a row from the tenth block on: on the real clock all of them go by in a fraction of a second. The failure is
+        // the decoder's own error, whichever it is: INVALIDDATA, or the AC-3 parser's verdict (the code of the device log).
+        for (damage, code) in [(FrameDamage.tornSyncWord, swift_AVERROR_INVALIDDATA()), (.shortenedFrameSize, Int32(-16_976_906))] {
+            let file = try damagedAC3File(blocks: 10..<80, damage: damage)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let rig = makeRig(live: LiveTuning())
+            let early = loadError { try rig.pipeline.load(url: file) }
             defer { rig.pipeline.stop() }
             if early == nil { playToTheEnd(rig) }
             let failure = early ?? (rig.pipeline.failureError as? FFmpegError)
-            #expect(rig.pipeline.state == .failed, "a torn frame after the audio had started was passed over")
-            #expect(failure?.code == swift_AVERROR_INVALIDDATA(), "\(String(describing: failure))")
-            #expect(failure?.operation.contains("audio") == true)
-            #expect(rig.pipeline.skippedPackets.audio == 0, "nothing is dropped once the audio has started")
+            #expect(rig.pipeline.state == .failed, "\(damage): a stream that loses 70 packets in a row played on")
+            #expect(failure?.code == code, "\(damage): \(String(describing: failure))")
+            #expect(failure?.operation.contains("audio") == true, "\(damage)")
+            #expect(rig.pipeline.liveCounters.discardedAudioPackets == 64, "\(damage): 64 were thrown away, the 65th ended it")
+            #expect(rig.pipeline.skippedPackets.audio == 0, "\(damage)")
+            #expect(!rig.audio.enqueued.isEmpty, "\(damage): the sound before the damage reached the renderer")
         }
+    }
+
+    @Test("The AC-3 parser's verdict is thrown away only after the join of a live stream: at the join and in a film it ends the load as before")
+    func theParsersVerdictIsToleratedOnlyAfterTheJoinOfALiveStream() throws {
+        let atTheJoin = try damagedAC3File(blocks: 0..<1, damage: .shortenedFrameSize)
+        let later = try damagedAC3File(blocks: 10..<11, damage: .shortenedFrameSize)
+        defer { for url in [atTheJoin, later] { try? FileManager.default.removeItem(at: url) } }
+
+        // At the join the tolerance is for the one code it always had (INVALIDDATA): this verdict ends the load, as in 1.7.8.
+        let join = makeRig(live: LiveTuning())
+        let joinEarly = loadError { try join.pipeline.load(url: atTheJoin) }
+        defer { join.pipeline.stop() }
+        if joinEarly == nil { playToTheEnd(join) }
+        let joinFailure = joinEarly ?? (join.pipeline.failureError as? FFmpegError)
+        #expect(join.pipeline.state == .failed, "the join passed over a verdict it never tolerated")
+        #expect(joinFailure?.code == -16_976_906, "\(String(describing: joinFailure))")
+        #expect(join.pipeline.skippedPackets.audio == 0)
+        #expect(join.pipeline.liveCounters.discardedAudioPackets == 0)
+
+        // A film: the same frame later in the file is the same error, and counts nothing.
+        let film = makeRig(live: nil)
+        let filmEarly = loadError { try film.pipeline.load(url: later) }
+        defer { film.pipeline.stop() }
+        if filmEarly == nil { playToTheEnd(film) }
+        let filmFailure = filmEarly ?? (film.pipeline.failureError as? FFmpegError)
+        #expect(film.pipeline.state == .failed, "a film passed over a frame its decoder refused")
+        #expect(filmFailure?.code == -16_976_906, "\(String(describing: filmFailure))")
+        #expect(film.pipeline.liveCounters == .zero)
+    }
+
+    @Test("A frame damaged inside its audio blocks - found, read, and wrong - does not end a live stream")
+    func aFrameDamagedInsideItsBlocksDoesNotEndALiveStream() throws {
+        let damaged = try damagedAC3File(blocks: 10..<11, damage: .bodyBytesInverted)
+        defer { try? FileManager.default.removeItem(at: damaged) }
+        let rig = makeRig(live: LiveTuning())
+        try rig.pipeline.load(url: damaged)
+        defer { rig.pipeline.stop() }
+        playToTheEnd(rig)
+        // (What libavcodec does with such a frame - conceal it or refuse it - is its business; what is asked here is that the
+        // stream does not end for it. The line below is for the person reading the run.)
+        print("damaged frame: state \(rig.pipeline.state), failure \(String(describing: rig.pipeline.failureError)), discarded \(rig.pipeline.liveCounters.discardedAudioPackets), buffers \(rig.audio.enqueued.count)")
+        #expect(rig.pipeline.state != .failed, "\(String(describing: rig.pipeline.failureError))")
+        #expect(rig.timeline.pendingBoundary != nil, "the stream did not play to its end")
     }
 
     @Test("A stream whose audio keeps being rejected is not a join and fails")
@@ -614,6 +816,7 @@ struct LiveInputTests {
         #expect(failure?.code == swift_AVERROR_INVALIDDATA(), "\(String(describing: failure))")
         // It gave up at the bound, not before: 64 packets dropped, the 65th is the error.
         #expect(live.pipeline.skippedPackets.audio == 64)
+        #expect(live.pipeline.liveCounters.discardedAudioPackets == 0, "a join that gave up is not a stream whose audio has started: the packet after the bound is the error")
         #expect(live.audio.enqueued.isEmpty)
     }
 
@@ -667,6 +870,95 @@ struct LiveInputTests {
         // …and the tolerance still covers the tear once the decoder has started: it is the caller's flag, not the decoder's state.
         let droppedAgain = try decoder.decode(bad, emit: { _ in emitted += 1 }, tolerateUndecodable: true)
         #expect(droppedAgain)
+    }
+
+    @Test("The decoder hands back the error of a packet it cannot decode - and notes the hole in its clock - instead of throwing it; a good packet decodes as before")
+    func theDecoderReturnsTheErrorOfAnUndecodablePacketAndNotesTheHole() throws {
+        let probed = try SourceProbe.open(url: fixture("h264_ac3_30s.ts"))
+        defer { withExtendedLifetime(probed) {} }
+        let context = try #require(probed.peekContextForTesting())
+        let audioIndex = try #require((0..<Int(context.pointee.nb_streams)).first {
+            context.pointee.streams[$0]!.pointee.codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO
+        })
+        let stream = try #require(context.pointee.streams[audioIndex])
+        let decoder = try SoftwareAudioDecoder(codecpar: stream.pointee.codecpar, timeBase: stream.pointee.time_base)
+        defer { decoder.close() }
+
+        var emitted = 0
+        var packet = av_packet_alloc()
+        defer { av_packet_free(&packet) }
+        // A few good ones first, so that the decoder has started and its clock is anchored and predicting.
+        var goodOnes = 0
+        while goodOnes < 3, av_read_frame(context, packet) >= 0 {
+            defer { av_packet_unref(packet) }
+            guard Int(packet!.pointee.stream_index) == audioIndex else { continue }
+            let rejected = try decoder.decodeDiscardingUndecodable(packet, emit: { _ in emitted += 1 })
+            #expect(rejected == nil, "a good packet is not rejected: \(String(describing: rejected))")
+            goodOnes += 1
+        }
+        try #require(emitted >= 3)
+        let before = decoder.clockState
+        #expect(before.isAnchored)
+
+        var bad: UnsafeMutablePointer<AVPacket>? = try #require(av_packet_alloc())
+        defer { av_packet_free(&bad) }
+        try #require(av_new_packet(bad, 64) >= 0)
+        memset(bad!.pointee.data, 0xFF, 64)
+        let emittedBefore = emitted
+        let rejection = try decoder.decodeDiscardingUndecodable(bad, emit: { _ in emitted += 1 })
+        #expect(rejection?.code == swift_AVERROR_INVALIDDATA(), "\(String(describing: rejection))")
+        #expect(rejection?.operation.contains("audio") == true)
+        #expect(emitted == emittedBefore, "nothing came out of the packet")
+        let after = decoder.clockState
+        #expect(after.nextSample == before.nextSample, "a packet that said nothing about its length leaves the count where it was")
+        #expect(after != before, "...but the clock was told that a packet is missing there")
+    }
+
+    @Test("Whatever is wrong with an AC-3 frame, the audio decoder decodes it or refuses it with an error that is content - and the device log's code is one")
+    func aDamagedAudioFrameIsDecodedOrRejectedAsContentAndNothingElseComesOut() throws {
+        for damage in FrameDamage.allCases {
+            // Every one of the 625 frames of the file, damaged.
+            let file = try damagedAC3File(blocks: 0..<625, damage: damage)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let probed = try SourceProbe.open(url: file)
+            defer { withExtendedLifetime(probed) {} }
+            let context = try #require(probed.peekContextForTesting())
+            let audioIndex = try #require((0..<Int(context.pointee.nb_streams)).first {
+                context.pointee.streams[$0]!.pointee.codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO
+            })
+            let stream = try #require(context.pointee.streams[audioIndex])
+            let decoder = try SoftwareAudioDecoder(codecpar: stream.pointee.codecpar, timeBase: stream.pointee.time_base)
+            defer { decoder.close() }
+
+            var packet = av_packet_alloc()
+            defer { av_packet_free(&packet) }
+            var frames = 0
+            var buffers = 0
+            var refusals: [Int32: Int] = [:]
+            while av_read_frame(context, packet) >= 0 {
+                defer { av_packet_unref(packet) }
+                guard Int(packet!.pointee.stream_index) == audioIndex else { continue }
+                frames += 1
+                do {
+                    try decoder.decode(packet, emit: { _ in buffers += 1 })
+                } catch let error as FFmpegError {
+                    refusals[error.code, default: 0] += 1
+                }
+            }
+            print("damage '\(damage)': \(frames) frames, \(buffers) buffers out, refused with \(refusals.sorted { $0.key < $1.key })")
+            #expect(frames == 625, "\(damage)")
+            let notContent = refusals.filter { !SoftwareAudioDecoder.isUndecodableContent($0.key) }
+            #expect(notContent.isEmpty, "\(damage): errors that are not content came out of damaged frames: \(notContent)")
+            switch damage {
+            case .tornSyncWord:
+                #expect(refusals[swift_AVERROR_INVALIDDATA(), default: 0] > 600, "\(damage): \(refusals)")
+            case .shortenedFrameSize:
+                #expect(refusals[-16_976_906, default: 0] > 600, "this damage is meant to reproduce the code of the device log; it came out as \(refusals)")
+            case .bodyBytesInverted:
+                // Whatever libavcodec does with it, this test only shows (the print above) and that nothing but content comes out.
+                #expect(buffers > 0, "\(damage)")
+            }
+        }
     }
 
     // MARK: - The decoder's settings

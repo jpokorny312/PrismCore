@@ -106,6 +106,11 @@ struct AudioClock: Equatable {
         self.pending = nil
     }
 
+    /// A packet was thrown away between two buffers because it could not be decoded
+    /// (`SoftwareAudioDecoder.decodeDiscardingUndecodable`): STUB, does nothing yet.
+    mutating func noteDiscontinuity(skippedSamples: Int64?) {
+    }
+
     /// Drop the anchor. Called on flush (seek, stop, track change): the next
     /// buffer re-anchors on its own source PTS instead of continuing a count
     /// that belongs to the timeline we just left.
