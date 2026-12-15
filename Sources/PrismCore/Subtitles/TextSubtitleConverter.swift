@@ -577,7 +577,7 @@ enum TextSubtitleConverter {
         if allowedTags.contains(name) { return (String(tail[tail.startIndex...close]), length) }
         if droppedTags.contains(name) { return ("", length) }
         switch name {
-        case "br": return (isClosing ? "" : "\n", length)
+        case "br": return ("\n", length)
         case "em": return (isClosing ? "</i>" : "<i>", length)
         case "strong": return (isClosing ? "</b>" : "<b>", length)
         default: return nil
