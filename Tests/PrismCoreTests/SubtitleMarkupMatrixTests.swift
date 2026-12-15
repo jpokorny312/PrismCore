@@ -59,6 +59,10 @@ struct SubtitleMarkupMatrixTests {
         Row(label: "srt <a href>", kind: .subrip, payload: "<a href=\"http://x.y\">Link</a>", text: "Link"),
         Row(label: "srt <Name> angle names", kind: .subrip, payload: "<Tom> I'm here", text: "&lt;Tom> I'm here"),
         Row(label: "srt <3 / a < b > c", kind: .subrip, payload: "I <3 you; a < b > c", text: "I &lt;3 you; a &lt; b > c"),
+        Row(label: "srt <p>Eins</p><p>Zwei</p>", kind: .subrip, payload: "<p>Eins</p><p>Zwei</p>", text: "Eins\nZwei"),
+        Row(label: "srt {SIGHS) OCR brace before a block", kind: .subrip, payload: "{SIGHS) Okay.\n{\\i1}Yes{\\i0}", text: "{SIGHS) Okay.\n<i>Yes</i>"),
+        Row(label: "srt x { y {\\an8} z", kind: .subrip, payload: "x { y {\\an8} z", text: "x { y  z", alignment: 8),
+        Row(label: "srt <i>a<br></i>", kind: .subrip, payload: "<i>a<br></i>", text: "<i>a</i>"),
         // F15-F18 of the Android matrix (the same inputs).
         Row(label: "F15 a < b", kind: .subrip, payload: "a < b", text: "a &lt; b"),
         Row(label: "F16 <3", kind: .subrip, payload: "<3", text: "&lt;3"),
@@ -73,6 +77,7 @@ struct SubtitleMarkupMatrixTests {
         Row(label: "srt multi-line <i>", kind: .subrip, payload: "<i>Line one\nLine two</i>", text: "<i>Line one\nLine two</i>"),
         Row(label: "srt \\N literal", kind: .subrip, payload: "One\\NTwo", text: "One\nTwo"),
         Row(label: "srt <v Roger>/<c.yellow>", kind: .subrip, payload: "<v Roger>Hi</v> <c.yellow>y</c>", text: "<v Roger>Hi</v> <c.yellow>y</c>"),
+        // KNOWN GAP, NOT A RULE: the converter passes the attributes of an allowed tag through (the overlay then draws no italic).
         Row(label: "srt <i attr>", kind: .subrip, payload: "<i class=\"x\">Attr</i>", text: "<i class=\"x\">Attr</i>"),
         Row(label: "srt --> inside", kind: .subrip, payload: "a --> b", text: "a --&gt; b"),
         // ASS (Matroska S_TEXT/ASS)
@@ -89,6 +94,7 @@ struct SubtitleMarkupMatrixTests {
         Row(label: "ass <br> inside ASS", kind: .ass, payload: ass("one<br>two"), text: "one\ntwo"),
         // WebVTT payload (S_TEXT/WEBVTT)
         Row(label: "vtt <c.yellow><i>", kind: .webvtt, payload: "<c.yellow>Yellow</c> <i>it</i>", text: "<c.yellow>Yellow</c> <i>it</i>"),
+        // KNOWN GAP, NOT A RULE: a WebVTT timestamp tag is shown as text (`&lt;00:00:01.000>`); written down so that a change is seen.
         Row(label: "vtt <00:00:01.000> timestamp", kind: .webvtt, payload: "Hello <00:00:01.000>world", text: "Hello &lt;00:00:01.000>world"),
     ]
 
@@ -102,12 +108,12 @@ struct SubtitleMarkupMatrixTests {
         #expect(converted.placement?.alignment == row.alignment, "placement of \(row.label)")
     }
 
-    @Test("The matrix table is whole: the 45 rows of the harness (tools/subs-matrix/main.swift) plus F15-F18 and the two u1 rows, each label once")
+    @Test("The matrix table is whole: the 45 rows of the harness (tools/subs-matrix/main.swift) plus F15-F18 and the six u1 rows, each label once")
     func tableIsWhole() {
         let labels = Self.rows.map(\.label)
         #expect(Set(labels).count == labels.count)
-        // 45 harness rows + 4 (F15-F18) + 2 (`ass stray {`, `ass <br>`); the `<3 / a < b > c` row of the harness stays too.
-        #expect(Self.rows.count == 51)
+        // 45 harness rows + 4 (F15-F18) + 6 (`ass stray {`, `ass <br>`, `<p>` twice, the OCR brace, `<br>` before a closing tag); the `<3 / a < b > c` row of the harness stays too.
+        #expect(Self.rows.count == 55)
         #expect(Self.rows.contains { $0.label == "srt {\\an8} + stray {" })
         #expect(Self.rows.contains { $0.label == "F18 a <" })
     }
@@ -124,8 +130,8 @@ struct SubtitleMarkupMatrixTests {
         #expect(text("<i>a<br>b</i>") == "<i>a\nb</i>")
         // Two in a row are one break: a blank line would end the cue.
         #expect(text("a<br><br>b") == "a\nb")
-        // A closing `</br>` carries no break of its own and is not shown either.
-        #expect(text("a</br>b") == "ab")
+        // `</br>` is read as `<br>` by every HTML parser, so it is a break too.
+        #expect(text("a</br>b") == "a\nb")
     }
 
     @Test("<em> is italic and <strong> is bold, attributes dropped, in both directions")
@@ -140,9 +146,30 @@ struct SubtitleMarkupMatrixTests {
     @Test("The HTML tags with no WebVTT meaning are dropped, their words stay")
     func htmlTagsAreDropped() {
         func text(_ payload: String) -> String? { TextSubtitleConverter.cueText(from: Data(payload.utf8), kind: .subrip) }
-        for name in ["span", "s", "strike", "del", "center", "p", "div", "a", "big", "small", "font"] {
+        for name in ["span", "s", "strike", "del", "center", "a", "big", "small", "font"] {
             #expect(text("x <\(name) q=\"1\">in</\(name)> y") == "x in y", "<\(name)>")
         }
+    }
+
+    @Test("</p> and </div> end a line: two paragraphs are two lines, <center> has no break")
+    func paragraphEndsBreakTheLine() {
+        func text(_ payload: String) -> String? { TextSubtitleConverter.cueText(from: Data(payload.utf8), kind: .subrip) }
+        #expect(text("<p>Eins</p><p>Zwei</p>") == "Eins\nZwei")
+        #expect(text("<div>Eins</div><div>Zwei</div>") == "Eins\nZwei")
+        #expect(text("<p>Eins</p>") == "Eins", "no blank line at the end")
+        #expect(text("x <p class=\"c\">in</p> y") == "x in\ny")
+        #expect(text("<center>Eins</center><center>Zwei</center>") == "EinsZwei", "a centre has no break of its own")
+    }
+
+    @Test("A break or a closing tag at the edge of a line leaves no empty line in the styled text")
+    func tagsOnlyLinesJoinTheirNeighbour() {
+        func text(_ payload: String) -> String? { TextSubtitleConverter.cueText(from: Data(payload.utf8), kind: .subrip) }
+        #expect(text("<i>a<br></i>") == "<i>a</i>")
+        #expect(text("<i><br>a</i>") == "<i>a</i>")
+        #expect(text("<i>a</i><br><b>b</b>") == "<i>a</i>\n<b>b</b>", "a break between two runs stays a break")
+        #expect(text("<b><i>a<br></i></b>") == "<b><i>a</i></b>")
+        // Precondition: the same text with real words on the second line keeps its two lines.
+        #expect(text("<i>a<br>b</i>") == "<i>a\nb</i>")
     }
 
     @Test("A name that only STARTS like a known tag is text, and so is an unknown tag")
@@ -169,11 +196,32 @@ struct SubtitleMarkupMatrixTests {
         let converted = try #require(TextSubtitleConverter.convert(Data("{\\an8}Top { text".utf8), kind: .subrip, playResolution: nil))
         #expect(converted.text == "Top { text")
         #expect(converted.placement?.alignment == 8)
-        // A stray brace BEFORE the good block: the first `{` has a `}` after it, so the block runs from there to the
-        // first `}` (the rule of libass): its words are a comment, the second block still places the cue.
-        let before = try #require(TextSubtitleConverter.convert(Data("a { b {\\an8}c".utf8), kind: .subrip, playResolution: nil))
+    }
+
+    @Test("A stray brace BEFORE a good block is text, the innermost block wins (SubRip, sidecar): an OCR `(` read as `{`")
+    func strayBraceBeforeAGoodBlock() throws {
+        let before = try #require(TextSubtitleConverter.convert(Data("x { y {\\an8} z".utf8), kind: .subrip, playResolution: nil))
+        #expect(before.text == "x { y  z")
         #expect(before.placement?.alignment == 8)
-        #expect(before.text == "a c")
+        let ocr = try #require(TextSubtitleConverter.convert(Data("{SIGHS) Okay.\n{\\i1}Yes{\\i0}".utf8), kind: .subrip, playResolution: nil))
+        #expect(ocr.text == "{SIGHS) Okay.\n<i>Yes</i>")
+        #expect(ocr.text.contains("SIGHS) Okay."))
+        // Two stray braces, then a block: both are text.
+        let two = try #require(TextSubtitleConverter.convert(Data("a { b { c {\\i1}d".utf8), kind: .subrip, playResolution: nil))
+        #expect(two.text == "a { b { c <i>d</i>")
+        // A block that is whole is untouched by the rule (precondition: `{piano} {\\i1}x{\\i0}` has no brace inside a block).
+        let whole = try #require(TextSubtitleConverter.convert(Data("{piano} {\\i1}x{\\i0}".utf8), kind: .subrip, playResolution: nil))
+        #expect(whole.text == "<i>x</i>")
+    }
+
+    @Test("ASS behaves like libass: a block runs from its `{` to the FIRST `}`, a `{` inside it is a comment character")
+    func assKeepsTheRuleOfLibass() throws {
+        let converted = try #require(TextSubtitleConverter.convert(Data(Self.ass("x { y {\\an8} z").utf8), kind: .ass, playResolution: nil))
+        #expect(converted.text == "x  z", "`{ y {\\an8}` is one block of the script")
+        #expect(converted.placement?.alignment == 8)
+        // The same text as SubRip reads it differently (the test above): that is the whole point of the flag.
+        let asSubRip = try #require(TextSubtitleConverter.convert(Data("x { y {\\an8} z".utf8), kind: .subrip, playResolution: nil))
+        #expect(asSubRip.text != converted.text)
     }
 
     @Test("Braces with no closing brace at all leave the line as it is")
