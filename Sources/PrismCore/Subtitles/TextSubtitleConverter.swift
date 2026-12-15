@@ -336,7 +336,32 @@ enum TextSubtitleConverter {
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        return Converted(text: lines.joined(separator: "\n"), placement: translated.placement)
+        return Converted(text: joiningTagOnlyLines(lines).joined(separator: "\n"), placement: translated.placement)
+    }
+
+    /// A line that holds nothing but tags (`</i>` after `<i>a<br>`, `<i>` before
+    /// `<br>a`) is an empty line on the screen: a closing one goes to the end
+    /// of the line before it, an opening one to the start of the line after it.
+    private static func joiningTagOnlyLines(_ lines: [String]) -> [String] {
+        func isTagsOnly(_ line: String) -> Bool {
+            var rest = Substring(line)
+            while rest.hasPrefix("<"), let close = rest.firstIndex(of: ">") { rest = rest[rest.index(after: close)...] }
+            return rest.isEmpty
+        }
+        var joined: [String] = []
+        var pending = ""
+        for line in lines {
+            if isTagsOnly(line) {
+                if line.hasPrefix("</"), !joined.isEmpty { joined[joined.count - 1] += line } else { pending += line }
+            } else {
+                joined.append(pending + line)
+                pending = ""
+            }
+        }
+        if !pending.isEmpty {
+            if joined.isEmpty { joined.append(pending) } else { joined[joined.count - 1] += pending }
+        }
+        return joined
     }
 
     private static func normalized(_ text: String) -> String {
