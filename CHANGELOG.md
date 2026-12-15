@@ -769,6 +769,16 @@ source-compatible.)
 
 ### Fixed
 
+- **Subtitle text: the HTML markup of SubRip files is read, and one stray `{` no longer leaves a cue raw.**
+  `TextSubtitleConverter` dropped `<font>` and escaped every other tag it did not know, so `<span>`, `<s>`,
+  `<center>`, `<p>`, `<a>` and `<br>` showed up on the screen as text. The tags WebVTT has no word for
+  (`font span s strike del center p div a big small`) are now dropped with their words kept, `<br>` is a line
+  break, `<em>` is `<i>` and `<strong>` is `<b>`; what only looks like a tag (`<Tom>`, `<3`, `a < b`) stays visible
+  text (escaped as `&lt;`), and a name must end where a tag name ends (`<a-b>` is not `<a>`). In an ASS-style
+  `{...}` block run, a `{` that no `}` follows is plain text: `{\an8}Top { text` used to leave the whole line
+  raw, with the `{\an8}` on screen and no placement; now the closing block is translated and only the broken
+  one stays text. A dropped tag between `--` and `>` can no longer compose the `-->` that ends a cue.
+
 - **One audio packet the decoder cannot decode no longer ends a live session.**
   After the join, an error out of the audio decoder was an error: the pipeline ended with `.failed` and
   the host lost the picture with the sound. A device log of a live channel shows what that looked like

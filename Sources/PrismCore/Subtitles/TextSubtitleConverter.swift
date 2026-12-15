@@ -292,6 +292,16 @@ enum TextSubtitleConverter {
         "i", "b", "u", "v", "c", "lang", "ruby", "rt",
     ]
 
+    /// The HTML tags that SRT files carry and WebVTT has no word for: the tag
+    /// goes, the words inside it stay. (`font` was the only one before;
+    /// `<span>`, `<s>`, `<center>` … showed up as literal text on screen.)
+    /// `<br>` (a line break) and `<em>` / `<strong>` (`<i>` / `<b>`) are
+    /// translated in `tag(in:at:)`. A name that is NOT here and not above is
+    /// not a tag at all: `<Tom>` and `<3` are words and are shown.
+    private static let droppedTags: Set<String> = [
+        "font", "span", "s", "strike", "del", "center", "p", "div", "a", "big", "small",
+    ]
+
     /// Make a payload safe to sit inside a WebVTT cue: no cue-terminating
     /// blank lines, no `-->`, ASS overrides translated or gone, unknown
     /// markup escaped. Text only — `sanitizeStyled` also keeps the placement.
@@ -334,8 +344,10 @@ enum TextSubtitleConverter {
 
     /// Translates `{…}` override blocks: `\i` / `\b` / `\u` become balanced
     /// WebVTT tags, `\an` / `\a` / `\pos` become the placement, everything
-    /// else in a block is removed. Unbalanced braces are left alone rather
-    /// than eating the rest of the line.
+    /// else in a block is removed. A `{` that no `}` follows is plain text, so
+    /// one stray brace cannot eat the rest of the line or leave a good
+    /// `{\an8}` of the same line unread; the blocks that do close are
+    /// translated as always.
     ///
     /// Tags are opened lazily (on the first visible character they cover) and
     /// closed as a group whenever the active set changes, so the output is
@@ -345,13 +357,13 @@ enum TextSubtitleConverter {
     static func translateOverrides(_ text: String, playResolution: PlayResolution?) -> Converted {
         guard text.contains("{") else { return Converted(text: text, placement: nil) }
 
-        // Balance check first: the walk below has no way back once it has
-        // emitted tags for a block that never closes.
-        var depth = 0
-        for character in text {
-            if character == "{" { depth += 1 } else if character == "}" { depth = max(0, depth - 1) }
+        // The walk below has no way back once it has opened a block, so a `{`
+        // opens one only if a `}` is still to come: it ends at the first one.
+        // No `}` anywhere means nothing here is a block.
+        let characters = Array(text)
+        guard let lastClose = characters.lastIndex(of: "}") else {
+            return Converted(text: text, placement: nil)
         }
-        guard depth == 0 else { return Converted(text: text, placement: nil) }
 
         var output = ""
         var block: String?
@@ -365,7 +377,7 @@ enum TextSubtitleConverter {
             open = []
         }
 
-        for character in text {
+        for (position, character) in characters.enumerated() {
             if let current = block {
                 if character == "}" {
                     block = nil
@@ -376,7 +388,7 @@ enum TextSubtitleConverter {
                 }
                 continue
             }
-            if character == "{" {
+            if character == "{", position < lastClose {
                 block = ""
                 continue
             }
@@ -464,7 +476,9 @@ enum TextSubtitleConverter {
         }
     }
 
-    /// Escapes `&`, neutralizes `-->`, keeps known tags and escapes the rest.
+    /// Escapes `&`, neutralizes `-->`, keeps the tags WebVTT knows, translates
+    /// `<br>` / `<em>` / `<strong>`, drops the other HTML tags (words kept)
+    /// and escapes what only looks like a tag.
     private static func escapeAndMarkup(_ text: String) -> String {
         var output = ""
         var index = text.startIndex
@@ -481,13 +495,8 @@ enum TextSubtitleConverter {
                 output += "&amp;"
             case "<":
                 if let tag = tag(in: text, at: index) {
-                    // `font` is the one common tag WebVTT has no equivalent for
-                    // (SRT files are full of `<font color=…>`); drop the tag,
-                    // keep the words.
-                    if tag.name != "font" {
-                        output += tag.text
-                    }
-                    index = text.index(index, offsetBy: tag.text.count)
+                    output += tag.output
+                    index = text.index(index, offsetBy: tag.length)
                     continue
                 }
                 output += "&lt;"
@@ -504,7 +513,9 @@ enum TextSubtitleConverter {
             }
             index = text.index(after: index)
         }
-        return output
+        // A dropped tag between `--` and `>` brings them together: the one
+        // sequence that may never stand in a cue is looked for in the result.
+        return output.replacingOccurrences(of: "-->", with: "--&gt;")
     }
 
     /// An HTML character reference starting at `index`, if there is one.
@@ -519,15 +530,23 @@ enum TextSubtitleConverter {
         return String(tail[tail.startIndex...semicolon])
     }
 
-    /// A WebVTT-legal tag starting at `index`, with its name, if there is one.
-    private static func tag(in text: String, at index: String.Index) -> (name: String, text: String)? {
+    /// The tag that starts at `index`, if it is one of the known ones: what it
+    /// becomes in the cue (`output`) and how many characters of the source it
+    /// takes (`length`). `nil` for everything that only looks like a tag.
+    private static func tag(in text: String, at index: String.Index) -> (output: String, length: Int)? {
         let tail = text[index...]
         guard let close = tail.firstIndex(of: ">") else { return nil }
         let inner = tail[tail.index(after: tail.startIndex)..<close]
         guard !inner.isEmpty, !inner.contains("<") else { return nil }
-        let nameField = inner.hasPrefix("/") ? inner.dropFirst() : inner[...]
-        let name = String(nameField.prefix { $0.isLetter || $0.isNumber }).lowercased()
-        guard allowedTags.contains(name) || name == "font" else { return nil }
+        let isClosing = inner.hasPrefix("/")
+        let nameField = isClosing ? inner.dropFirst() : inner[...]
+        let nameRun = nameField.prefix { $0.isLetter || $0.isNumber }
+        let name = String(nameRun).lowercased()
+        // The name ends at the end of the tag, a space, a `/` or a `.` (a
+        // WebVTT class): `<a-b>` is not `<a>`, `<br2>` is not `<br>`.
+        if let after = nameField.dropFirst(nameRun.count).first, !(after.isWhitespace || after == "/" || after == ".") {
+            return nil
+        }
         // Only the name prefix is validated, so the rest of the tag is emitted
         // verbatim — and an inner ending in `--` composes `-->` with the
         // closing bracket, the one sequence that may never appear in a cue.
@@ -535,6 +554,14 @@ enum TextSubtitleConverter {
         // harness); rejecting it here routes the `<` to `&lt;` and the `--`
         // to the `-->` neutralizer instead.
         guard !inner.hasSuffix("--") else { return nil }
-        return (name, String(tail[tail.startIndex...close]))
+        let length = tail.distance(from: tail.startIndex, to: close) + 1
+        if allowedTags.contains(name) { return (String(tail[tail.startIndex...close]), length) }
+        if droppedTags.contains(name) { return ("", length) }
+        switch name {
+        case "br": return (isClosing ? "" : "\n", length)
+        case "em": return (isClosing ? "</i>" : "<i>", length)
+        case "strong": return (isClosing ? "</b>" : "<b>", length)
+        default: return nil
+        }
     }
 }
