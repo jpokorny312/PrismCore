@@ -76,7 +76,7 @@ enum TextSubtitleConverter {
             raw = movTextPayload(payload)
         }
         guard let raw else { return nil }
-        let converted = sanitizeStyled(raw, playResolution: playResolution)
+        let converted = sanitizeStyled(raw, playResolution: playResolution, isASS: kind == .ass)
         return converted.text.isEmpty ? nil : converted
     }
 
@@ -310,14 +310,14 @@ enum TextSubtitleConverter {
     }
 
     /// `sanitize`, plus the placement the ASS override blocks asked for.
-    static func sanitizeStyled(_ text: String, playResolution: PlayResolution?) -> Converted {
+    static func sanitizeStyled(_ text: String, playResolution: PlayResolution?, isASS: Bool = false) -> Converted {
         var result = normalized(text)
 
         // ASS override blocks (`{\i1}`, `{\an8}`, `{\pos(…)}`). The inline
         // styles WebVTT has words for become its tags; the placement is
         // lifted out; colours, fonts, karaoke and drawing are dropped, since
         // the system caption renderer applies the viewer's style anyway.
-        let translated = translateOverrides(result, playResolution: playResolution)
+        let translated = translateOverrides(result, playResolution: playResolution, isASS: isASS)
         result = translated.text
         // ASS line breaks and hard spaces, in their literal escaped form.
         result = result.replacingOccurrences(of: "\\N", with: "\n")
@@ -349,12 +349,20 @@ enum TextSubtitleConverter {
     /// `{\an8}` of the same line unread; the blocks that do close are
     /// translated as always.
     ///
+    /// What a `{` INSIDE a block means depends on the format. An ASS script is
+    /// read like libass: a block runs from its `{` to the first `}`, and a
+    /// `{` inside it is a comment character. In a SubRip file (or sidecar)
+    /// there is no such grammar - a `{` there is an OCR `(` or a typo - so
+    /// the `{` that is followed by another `{` before any `}` is text, and
+    /// the block starts anew at the later one (the innermost wins):
+    /// `{SIGHS) Okay.` followed by a line with `{\i1}` keeps its words.
+    ///
     /// Tags are opened lazily (on the first visible character they cover) and
     /// closed as a group whenever the active set changes, so the output is
     /// always properly nested and never carries an empty `<i></i>` — WebVTT
     /// tolerates neither overlap nor, in some renderers, an unclosed tag at
     /// the end of a cue.
-    static func translateOverrides(_ text: String, playResolution: PlayResolution?) -> Converted {
+    static func translateOverrides(_ text: String, playResolution: PlayResolution?, isASS: Bool = false) -> Converted {
         guard text.contains("{") else { return Converted(text: text, placement: nil) }
 
         // The walk below has no way back once it has opened a block, so a `{`
@@ -377,21 +385,8 @@ enum TextSubtitleConverter {
             open = []
         }
 
-        for (position, character) in characters.enumerated() {
-            if let current = block {
-                if character == "}" {
-                    block = nil
-                    apply(overrides: current, to: &desired, alignment: &alignment,
-                          anchor: &anchor, playResolution: playResolution)
-                } else {
-                    block = current + String(character)
-                }
-                continue
-            }
-            if character == "{", position < lastClose {
-                block = ""
-                continue
-            }
+        /// One visible (or white-space) character of the text: commits the pending style.
+        func emit(_ character: Character) {
             // Only a visible character commits the pending style; whitespace
             // between `{\i1}` and the word would otherwise open a tag over
             // nothing. Whitespace does close a style that just ended, so the
@@ -406,6 +401,30 @@ enum TextSubtitleConverter {
                 }
             }
             output.append(character)
+        }
+
+        for (position, character) in characters.enumerated() {
+            if let current = block {
+                if character == "{", !isASS {
+                    // not a block after all: its `{` and what came after it are text; this `{` starts the block
+                    for stray in "{" + current { emit(stray) }
+                    block = ""
+                    continue
+                }
+                if character == "}" {
+                    block = nil
+                    apply(overrides: current, to: &desired, alignment: &alignment,
+                          anchor: &anchor, playResolution: playResolution)
+                } else {
+                    block = current + String(character)
+                }
+                continue
+            }
+            if character == "{", position < lastClose {
+                block = ""
+                continue
+            }
+            emit(character)
         }
         closeAll()
 
