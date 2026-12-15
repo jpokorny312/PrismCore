@@ -302,6 +302,10 @@ enum TextSubtitleConverter {
         "font", "span", "s", "strike", "del", "center", "p", "div", "a", "big", "small",
     ]
 
+    /// Dropped like the rest, except that the END of one ends a line: two
+    /// paragraphs are two lines, not "EinsZwei". (`center` has no break.)
+    private static let breakAtTheEnd: Set<String> = ["p", "div"]
+
     /// Make a payload safe to sit inside a WebVTT cue: no cue-terminating
     /// blank lines, no `-->`, ASS overrides translated or gone, unknown
     /// markup escaped. Text only — `sanitizeStyled` also keeps the placement.
@@ -575,7 +579,7 @@ enum TextSubtitleConverter {
         guard !inner.hasSuffix("--") else { return nil }
         let length = tail.distance(from: tail.startIndex, to: close) + 1
         if allowedTags.contains(name) { return (String(tail[tail.startIndex...close]), length) }
-        if droppedTags.contains(name) { return ("", length) }
+        if droppedTags.contains(name) { return (isClosing && breakAtTheEnd.contains(name) ? "\n" : "", length) }
         switch name {
         case "br": return ("\n", length)
         case "em": return (isClosing ? "</i>" : "<i>", length)
